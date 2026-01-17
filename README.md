@@ -4,11 +4,11 @@ A Flutter-based iOS application that automatically monitors Taiwan High Speed Ra
 
 ## Features
 
-- 🔍 **Automatic Monitoring**: Continuously checks ticket availability for specified train numbers
-- 🎫 **Auto-Booking**: Automatically completes booking when tickets are found
-- 🔐 **CAPTCHA Support**: Flexible CAPTCHA recognition system with manual input
-- 📱 **iOS Native**: Built with Flutter for iOS devices
-- 💡 **Real-time Status**: Live monitoring status and booking progress updates
+- **Automatic Monitoring**: Continuously checks ticket availability for specified train numbers
+- **Auto-Booking**: Automatically completes booking when tickets are found
+- **CAPTCHA Support**: Flexible CAPTCHA recognition system with manual input
+- **iOS Native**: Built with Flutter for iOS devices
+- **Real-time Status**: Live monitoring status and booking progress updates
 
 ## How It Works
 
