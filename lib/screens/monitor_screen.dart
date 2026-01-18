@@ -9,8 +9,15 @@ import '../widgets/captcha_dialog.dart';
 
 class MonitorScreen extends StatefulWidget {
   final BookingInfo bookingInfo;
+  final bool useAutoCaptcha;
+  final String openAiApiKey;
 
-  const MonitorScreen({super.key, required this.bookingInfo});
+  const MonitorScreen({
+    super.key,
+    required this.bookingInfo,
+    this.useAutoCaptcha = false,
+    this.openAiApiKey = '',
+  });
 
   @override
   State<MonitorScreen> createState() => _MonitorScreenState();
@@ -23,10 +30,22 @@ class _MonitorScreenState extends State<MonitorScreen> {
   void initState() {
     super.initState();
 
-    // Create CAPTCHA service (manual input)
-    final captchaService = ManualCaptchaService(
-      onCaptchaRequired: _showCaptchaDialog,
-    );
+    // Create CAPTCHA service based on user preference
+    CaptchaService captchaService;
+    if (widget.useAutoCaptcha && widget.openAiApiKey.isNotEmpty) {
+      // Use OpenAI Vision API for automatic CAPTCHA recognition
+      captchaService = LLMCaptchaService(
+        apiKey: widget.openAiApiKey,
+        model: 'o3-mini',
+      );
+      print('[DEBUG] Using LLMCaptchaService with o3-mini model');
+    } else {
+      // Fall back to manual CAPTCHA input
+      captchaService = ManualCaptchaService(
+        onCaptchaRequired: _showCaptchaDialog,
+      );
+      print('[DEBUG] Using ManualCaptchaService');
+    }
 
     _bookingService = BookingService(captchaService: captchaService);
 
