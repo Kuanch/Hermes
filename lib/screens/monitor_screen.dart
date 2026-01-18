@@ -1,22 +1,17 @@
-import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../models/booking_info.dart';
 import '../models/booking_status.dart';
 import '../services/booking_service.dart';
-import '../services/captcha_service.dart';
-import '../widgets/captcha_dialog.dart';
 
+/// Monitor screen for tracking booking progress.
+/// Uses browser automation with automatic CAPTCHA recognition.
 class MonitorScreen extends StatefulWidget {
   final BookingInfo bookingInfo;
-  final bool useAutoCaptcha;
-  final String openAiApiKey;
 
   const MonitorScreen({
     super.key,
     required this.bookingInfo,
-    this.useAutoCaptcha = false,
-    this.openAiApiKey = '',
   });
 
   @override
@@ -30,42 +25,13 @@ class _MonitorScreenState extends State<MonitorScreen> {
   void initState() {
     super.initState();
 
-    // Create CAPTCHA service based on user preference
-    CaptchaService captchaService;
-    if (widget.useAutoCaptcha && widget.openAiApiKey.isNotEmpty) {
-      // Use OpenAI Vision API for automatic CAPTCHA recognition
-      captchaService = LLMCaptchaService(
-        apiKey: widget.openAiApiKey,
-        model: 'o3-mini',
-      );
-      print('[DEBUG] Using LLMCaptchaService with o3-mini model');
-    } else {
-      // Fall back to manual CAPTCHA input
-      captchaService = ManualCaptchaService(
-        onCaptchaRequired: _showCaptchaDialog,
-      );
-      print('[DEBUG] Using ManualCaptchaService');
-    }
-
-    _bookingService = BookingService(captchaService: captchaService);
+    // Create booking service (uses browser automation with OpenAI CAPTCHA)
+    _bookingService = BookingService();
 
     // Start monitoring
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _bookingService.startMonitoring(widget.bookingInfo);
     });
-  }
-
-  /// Show CAPTCHA dialog
-  Future<String?> _showCaptchaDialog(List<int> imageBytes) async {
-    if (!mounted) return null;
-
-    return await showDialog<String>(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => CaptchaDialog(
-        captchaImage: Uint8List.fromList(imageBytes),
-      ),
-    );
   }
 
   @override

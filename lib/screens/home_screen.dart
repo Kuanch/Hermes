@@ -16,13 +16,11 @@ class _HomeScreenState extends State<HomeScreen> {
   final _idNumberController = TextEditingController();
   final _phoneController = TextEditingController();
   final _emailController = TextEditingController();
-  final _apiKeyController = TextEditingController();
 
   DateTime _selectedDate = DateTime.now();
   String _fromStation = '台北';
   String _toStation = '台南';
   String _seatPreference = '標準';
-  bool _useAutoCaptcha = true;  // Use OpenAI for CAPTCHA by default
 
   // Ticket quantities
   int _fullFareTickets = 1;
@@ -348,49 +346,32 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _buildApiKeySection() {
     return Card(
+      color: Colors.green.shade50,
       child: Padding(
         padding: const EdgeInsets.all(12.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+        child: Row(
           children: [
-            Row(
-              children: [
-                const Text(
-                  'Auto CAPTCHA (OpenAI)',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                ),
-                const Spacer(),
-                Switch(
-                  value: _useAutoCaptcha,
-                  onChanged: (value) => setState(() => _useAutoCaptcha = value),
-                  activeColor: Colors.orange,
-                ),
-              ],
+            Icon(Icons.check_circle, color: Colors.green.shade700),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Auto CAPTCHA Enabled',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.green.shade700,
+                    ),
+                  ),
+                  Text(
+                    'Using OpenAI Vision (gpt-4o-mini) for automatic CAPTCHA recognition',
+                    style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+                  ),
+                ],
+              ),
             ),
-            if (_useAutoCaptcha) ...[
-              const SizedBox(height: 8),
-              TextFormField(
-                controller: _apiKeyController,
-                decoration: const InputDecoration(
-                  labelText: 'OpenAI API Key',
-                  hintText: 'sk-...',
-                  border: OutlineInputBorder(),
-                  prefixIcon: Icon(Icons.key),
-                ),
-                obscureText: true,
-                validator: (value) {
-                  if (_useAutoCaptcha && (value == null || value.isEmpty)) {
-                    return 'API key required for auto CAPTCHA';
-                  }
-                  return null;
-                },
-              ),
-              const SizedBox(height: 8),
-              Text(
-                'Using o3-mini model for CAPTCHA recognition',
-                style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
-              ),
-            ],
           ],
         ),
       ),
@@ -465,8 +446,6 @@ class _HomeScreenState extends State<HomeScreen> {
         MaterialPageRoute(
           builder: (context) => MonitorScreen(
             bookingInfo: bookingInfo,
-            useAutoCaptcha: _useAutoCaptcha,
-            openAiApiKey: _apiKeyController.text,
           ),
         ),
       );
@@ -479,7 +458,6 @@ class _HomeScreenState extends State<HomeScreen> {
     _idNumberController.dispose();
     _phoneController.dispose();
     _emailController.dispose();
-    _apiKeyController.dispose();
     super.dispose();
   }
 }
