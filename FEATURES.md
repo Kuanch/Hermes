@@ -179,6 +179,45 @@ This document tracks the implementation progress of improvements based on HAR fi
 
 ---
 
+## Phase 7: Browser Automation (Priority: CRITICAL)
+
+### 7.1 Anti-Bot Protection Bypass
+**Problem:** THSR website uses sophisticated anti-bot protection:
+- TLS fingerprinting (detects non-browser HTTP clients)
+- JavaScript challenges
+- Behavioral analysis
+
+**Solution:** Use Puppeteer to control a real Chrome browser
+
+- [x] Add `puppeteer` package to dependencies
+- [x] Create `ThsrBrowserService` class
+- [x] Implement browser initialization with anti-detection flags
+- [x] Implement form filling (stations, date, train number, tickets)
+- [x] Implement CAPTCHA capture
+- [x] Integrate OpenAI Vision API (gpt-4o-mini) for CAPTCHA recognition
+- [x] Implement result detection (success, no tickets, CAPTCHA error)
+- [x] Create automated integration test
+
+**Files:** `lib/services/thsr_browser_service.dart`, `pubspec.yaml`
+**Status:** COMPLETED
+
+### 7.2 Integration Testing
+- [x] Test Train 673, 2026/02/04, 台北→桃園
+- [x] Verify form filling works correctly
+- [x] Verify CAPTCHA recognition with OpenAI Vision
+- [x] Verify ticket availability detection
+- [x] Verify reaching confirmation page (BookingS3)
+
+**Test Files:** `test_browser_full.dart`, `test_browser_auto.dart`
+**Status:** COMPLETED - Successfully found tickets for Train 673!
+
+**Test Results:**
+- Puppeteer successfully bypasses anti-bot protection
+- OpenAI gpt-4o-mini accurately recognizes THSR CAPTCHAs
+- Full booking flow works: form → CAPTCHA → submit → confirmation page
+
+---
+
 ## Verification Checklist
 
 After each implementation phase:
@@ -207,6 +246,8 @@ After each implementation phase:
 | 5.4 | OpenAI CAPTCHA Integration | COMPLETED |
 | 6.1 | API Service Tests | COMPLETED (15 tests) |
 | 6.2 | Model Tests | COMPLETED (16 tests) |
+| 7.1 | Browser Automation (Puppeteer) | COMPLETED |
+| 7.2 | Integration Testing | COMPLETED |
 
 ---
 
@@ -224,6 +265,9 @@ After each implementation phase:
 | `test/models/ticket_quantities_test.dart` | NEW - TicketQuantities model tests (9 tests) |
 | `test/services/thsr_api_service_test.dart` | NEW - API service logic tests (15 tests) |
 | `test/widget_test.dart` | Updated app title expectation |
+| `lib/services/thsr_browser_service.dart` | NEW - Browser-based booking service using Puppeteer with OpenAI CAPTCHA |
+| `test_browser_full.dart` | NEW - Fully automated browser integration test |
+| `pubspec.yaml` | Added puppeteer dependency |
 | `FEATURES.md` | Progress tracking document |
 
 ---
