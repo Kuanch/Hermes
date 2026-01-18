@@ -53,17 +53,31 @@ class ThsrApiService {
 
       // Use HttpClient directly for better control over redirects
       final httpClient = HttpClient();
+      // Set connection timeout
+      httpClient.connectionTimeout = const Duration(seconds: 15);
       // Allow self-signed or untrusted certificates (for testing)
       httpClient.badCertificateCallback = (cert, host, port) => true;
 
-      final request = await httpClient.getUrl(Uri.parse('$baseUrl/?locale=tw'));
+      print('[DEBUG] Connecting to $baseUrl/?locale=tw ...');
+      final request = await httpClient.getUrl(Uri.parse('$baseUrl/?locale=tw')).timeout(
+        const Duration(seconds: 15),
+        onTimeout: () {
+          throw Exception('Connection timeout after 15 seconds');
+        },
+      );
 
       // Add headers
       request.headers.set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36');
       request.headers.set('Accept', 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8');
       request.headers.set('Accept-Language', 'zh-TW,zh;q=0.9,en;q=0.8');
 
-      final response = await request.close();
+      print('[DEBUG] Sending request...');
+      final response = await request.close().timeout(
+        const Duration(seconds: 15),
+        onTimeout: () {
+          throw Exception('Response timeout after 15 seconds');
+        },
+      );
 
       print('[DEBUG] Session response status: ${response.statusCode}');
       print('[DEBUG] Session response headers: ${response.headers}');

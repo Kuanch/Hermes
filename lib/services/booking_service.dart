@@ -2,22 +2,24 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import '../models/booking_info.dart';
 import '../models/booking_status.dart';
-import 'thsr_api_service.dart';
-import 'captcha_service.dart';
+import 'thsr_browser_service.dart';
 
+/// Service for monitoring and booking THSR tickets.
+/// Uses browser automation (Puppeteer) to bypass anti-bot protection.
+///
+/// Note: Only works on desktop platforms (Windows, macOS, Linux).
 class BookingService extends ChangeNotifier {
-  late final ThsrApiService _apiService;
+  ThsrBrowserService? _browserService;
   BookingStatus _status = BookingStatus(
     state: BookingState.idle,
     message: '尚未開始',
   );
 
   Timer? _monitorTimer;
-  int _checkInterval = 5; // Default: check every 5 seconds
+  int _checkInterval = 10; // Default: check every 10 seconds (browser needs more time)
+  bool _isChecking = false;
 
-  BookingService({required CaptchaService captchaService}) {
-    _apiService = ThsrApiService(captchaService: captchaService);
-  }
+  BookingService();
 
   BookingStatus get status => _status;
   bool get isRunning => _status.isRunning;
@@ -35,16 +37,27 @@ class BookingService extends ChangeNotifier {
 
     _updateStatus(BookingStatus(
       state: BookingState.monitoring,
-      message: 'Initializing...',
+      message: 'Initializing browser...',
       lastCheckTime: DateTime.now(),
     ));
 
-    // Initialize session
-    await _apiService.initSession();
+    // Initialize browser service
+    _browserService = ThsrBrowserService();
+
+    try {
+      await _browserService!.init(headless: false); // Show browser for debugging
+    } catch (e) {
+      _updateStatus(BookingStatus(
+        state: BookingState.failed,
+        message: 'Failed to launch browser: $e',
+        lastCheckTime: DateTime.now(),
+      ));
+      return;
+    }
 
     _updateStatus(BookingStatus(
       state: BookingState.monitoring,
-      message: 'Monitoring, waiting for tickets...',
+      message: 'Browser ready. Monitoring for tickets...',
       lastCheckTime: DateTime.now(),
     ));
 
@@ -75,6 +88,10 @@ class BookingService extends ChangeNotifier {
 
   /// Check and book
   Future<void> _checkAndBook(BookingInfo bookingInfo) async {
+    // Prevent concurrent checks
+    if (_isChecking) return;
+    _isChecking = true;
+
     try {
       final now = DateTime.now();
       final newCheckCount = _status.checkCount + 1;
@@ -82,13 +99,20 @@ class BookingService extends ChangeNotifier {
       _updateStatus(_status.copyWith(
         lastCheckTime: now,
         checkCount: newCheckCount,
-        message: 'Checking... (Attempt $newCheckCount)',
+        message: 'Checking availability... (Attempt $newCheckCount)',
       ));
 
-      // Query ticket availability
-      final hasTicket = await _apiService.checkTicketAvailability(bookingInfo);
+      // Query ticket availability using browser
+      final result = await _browserService!.checkTicketAvailability(bookingInfo);
 
-      if (hasTicket) {
+      if (result.shouldRetry) {
+        // CAPTCHA error, will retry on next interval
+        _updateStatus(_status.copyWith(
+          message: 'CAPTCHA incorrect, will retry... (Attempt $newCheckCount)',
+          lastCheckTime: now,
+          checkCount: newCheckCount,
+        ));
+      } else if (result.success && result.hasTickets) {
         _updateStatus(BookingStatus(
           state: BookingState.ticketFound,
           message: 'Tickets found! Preparing to book...',
@@ -100,7 +124,7 @@ class BookingService extends ChangeNotifier {
         await _executeBooking(bookingInfo, newCheckCount);
       } else {
         _updateStatus(_status.copyWith(
-          message: 'No tickets, continuing to monitor... (Attempt $newCheckCount)',
+          message: result.message ?? 'No tickets, continuing... (Attempt $newCheckCount)',
           lastCheckTime: now,
           checkCount: newCheckCount,
         ));
@@ -113,6 +137,8 @@ class BookingService extends ChangeNotifier {
         checkCount: _status.checkCount,
       ));
       stopMonitoring();
+    } finally {
+      _isChecking = false;
     }
   }
 
@@ -126,23 +152,23 @@ class BookingService extends ChangeNotifier {
         checkCount: checkCount,
       ));
 
-      final bookingCode = await _apiService.bookTicket(bookingInfo);
+      final result = await _browserService!.completeBooking(bookingInfo);
 
-      if (bookingCode != null && bookingCode.isNotEmpty) {
+      if (result.success && result.bookingCode != null) {
         // Booking successful
         _updateStatus(BookingStatus(
           state: BookingState.success,
-          message: 'Booking successful! Code: $bookingCode',
+          message: 'Booking successful! Code: ${result.bookingCode}',
           lastCheckTime: DateTime.now(),
           checkCount: checkCount,
-          bookingCode: bookingCode,
+          bookingCode: result.bookingCode,
         ));
         stopMonitoring();
       } else {
         // Booking failed (possibly taken by others)
         _updateStatus(BookingStatus(
           state: BookingState.monitoring,
-          message: 'Booking failed, continuing to monitor...',
+          message: 'Booking failed: ${result.message ?? "Unknown error"}, continuing...',
           lastCheckTime: DateTime.now(),
           checkCount: checkCount,
         ));
@@ -166,7 +192,7 @@ class BookingService extends ChangeNotifier {
   @override
   void dispose() {
     stopMonitoring();
-    _apiService.dispose();
+    _browserService?.dispose();
     super.dispose();
   }
 }
