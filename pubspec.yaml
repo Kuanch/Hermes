@@ -44,6 +44,9 @@ dependencies:
   # HTML parser
   html: ^0.15.4
 
+  # Browser automation (bypasses anti-bot protection)
+  puppeteer: ^3.13.0
+
 dev_dependencies:
   flutter_test:
     sdk: flutter
