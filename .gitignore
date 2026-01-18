@@ -53,3 +53,20 @@ app.*.map.json
 
 # HAR files (network traces)
 *.har
+
+# API keys and secrets
+gpt_key.txt
+*.key
+
+# Test artifacts
+test_browser*.dart
+captcha*.png
+screenshot*.png
+result*.html
+page_content.html
+
+# Chrome/Puppeteer cache
+.local-chrome/
+
+# Temporary files
+nul
