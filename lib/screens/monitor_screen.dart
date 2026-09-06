@@ -9,10 +9,7 @@ import '../services/booking_service.dart';
 class MonitorScreen extends StatefulWidget {
   final BookingInfo bookingInfo;
 
-  const MonitorScreen({
-    super.key,
-    required this.bookingInfo,
-  });
+  const MonitorScreen({super.key, required this.bookingInfo});
 
   @override
   State<MonitorScreen> createState() => _MonitorScreenState();
@@ -108,11 +105,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
         padding: const EdgeInsets.all(16.0),
         child: Column(
           children: [
-            Icon(
-              _getStatusIcon(status.state),
-              size: 48,
-              color: Colors.white,
-            ),
+            Icon(_getStatusIcon(status.state), size: 48, color: Colors.white),
             const SizedBox(height: 12),
             Text(
               _getStatusTitle(status.state),
@@ -126,10 +119,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
             Text(
               status.message,
               textAlign: TextAlign.center,
-              style: const TextStyle(
-                fontSize: 16,
-                color: Colors.white,
-              ),
+              style: const TextStyle(fontSize: 16, color: Colors.white),
             ),
             if (status.bookingCode != null) ...[
               const SizedBox(height: 12),
@@ -189,17 +179,11 @@ class _MonitorScreenState extends State<MonitorScreen> {
             const SizedBox(height: 8),
             Text(
               value,
-              style: const TextStyle(
-                fontSize: 20,
-                fontWeight: FontWeight.bold,
-              ),
+              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
             ),
             Text(
               label,
-              style: TextStyle(
-                fontSize: 12,
-                color: Colors.grey.shade600,
-              ),
+              style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
             ),
           ],
         ),
@@ -210,15 +194,26 @@ class _MonitorScreenState extends State<MonitorScreen> {
   Widget _buildActionButton(BookingService service) {
     if (service.status.state == BookingState.success) {
       return ElevatedButton(
-        onPressed: () => Navigator.pop(context),
+        onPressed: () async {
+          await service.acknowledgeOutcome();
+          if (mounted) Navigator.pop(context);
+        },
         style: ElevatedButton.styleFrom(
           backgroundColor: Colors.green,
           padding: const EdgeInsets.symmetric(vertical: 16),
         ),
-        child: const Text(
-          'Done',
-          style: TextStyle(fontSize: 18),
+        child: const Text('Done', style: TextStyle(fontSize: 18)),
+      );
+    }
+
+    if (service.status.state == BookingState.needsAttention) {
+      return ElevatedButton(
+        onPressed: () => _acknowledgeUncertainOutcome(service),
+        style: ElevatedButton.styleFrom(
+          backgroundColor: Colors.amber.shade800,
+          padding: const EdgeInsets.symmetric(vertical: 16),
         ),
+        child: const Text('I Checked THSR', style: TextStyle(fontSize: 18)),
       );
     }
 
@@ -229,10 +224,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
           backgroundColor: Colors.red,
           padding: const EdgeInsets.symmetric(vertical: 16),
         ),
-        child: const Text(
-          'Back',
-          style: TextStyle(fontSize: 18),
-        ),
+        child: const Text('Back', style: TextStyle(fontSize: 18)),
       );
     }
 
@@ -242,10 +234,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
         backgroundColor: Colors.grey.shade700,
         padding: const EdgeInsets.symmetric(vertical: 16),
       ),
-      child: const Text(
-        'Stop Monitoring',
-        style: TextStyle(fontSize: 18),
-      ),
+      child: const Text('Stop Monitoring', style: TextStyle(fontSize: 18)),
     );
   }
 
@@ -282,6 +271,8 @@ class _MonitorScreenState extends State<MonitorScreen> {
         return Colors.deepOrange;
       case BookingState.success:
         return Colors.green;
+      case BookingState.needsAttention:
+        return Colors.amber.shade800;
       case BookingState.failed:
         return Colors.red;
     }
@@ -299,6 +290,8 @@ class _MonitorScreenState extends State<MonitorScreen> {
         return Icons.shopping_cart;
       case BookingState.success:
         return Icons.check_circle;
+      case BookingState.needsAttention:
+        return Icons.priority_high;
       case BookingState.failed:
         return Icons.error;
     }
@@ -316,6 +309,8 @@ class _MonitorScreenState extends State<MonitorScreen> {
         return 'Booking';
       case BookingState.success:
         return 'Booking Successful';
+      case BookingState.needsAttention:
+        return 'Manual Check Required';
       case BookingState.failed:
         return 'Booking Failed';
     }
@@ -335,7 +330,9 @@ class _MonitorScreenState extends State<MonitorScreen> {
         context: context,
         builder: (context) => AlertDialog(
           title: const Text('Confirm Exit'),
-          content: const Text('Monitoring is in progress. Are you sure you want to stop and exit?'),
+          content: const Text(
+            'Monitoring is in progress. Are you sure you want to stop and exit?',
+          ),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(context, false),
@@ -379,6 +376,34 @@ class _MonitorScreenState extends State<MonitorScreen> {
 
     if (shouldStop == true) {
       service.stopMonitoring();
+      if (mounted) Navigator.pop(context);
+    }
+  }
+
+  Future<void> _acknowledgeUncertainOutcome(BookingService service) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Clear Safety Lock?'),
+        content: const Text(
+          'Only continue after checking your booking records on the official THSR website. '
+          'Clearing the lock allows this trip to be submitted again.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('I Checked'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed == true) {
+      await service.acknowledgeOutcome();
       if (mounted) Navigator.pop(context);
     }
   }

@@ -1,10 +1,11 @@
 enum BookingState {
-  idle,           // Idle
-  monitoring,     // Monitoring
-  ticketFound,    // Tickets found
-  booking,        // Booking in progress
-  success,        // Booking successful
-  failed,         // Booking failed
+  idle, // Idle
+  monitoring, // Monitoring
+  ticketFound, // Tickets found
+  booking, // Booking in progress
+  success, // Booking successful
+  needsAttention, // Submission outcome is uncertain; do not retry automatically
+  failed, // Booking failed
 }
 
 class BookingStatus {
@@ -12,7 +13,7 @@ class BookingStatus {
   final String message;
   final DateTime? lastCheckTime;
   final int checkCount;
-  final String? bookingCode;  // Booking code
+  final String? bookingCode; // Booking code
 
   BookingStatus({
     required this.state,
@@ -38,7 +39,9 @@ class BookingStatus {
     );
   }
 
-  bool get isRunning => state == BookingState.monitoring || state == BookingState.booking;
+  bool get isRunning =>
+      state == BookingState.monitoring || state == BookingState.booking;
   bool get isSuccess => state == BookingState.success;
+  bool get needsAttention => state == BookingState.needsAttention;
   bool get isFailed => state == BookingState.failed;
 }

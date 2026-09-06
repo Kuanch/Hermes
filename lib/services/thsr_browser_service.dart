@@ -4,6 +4,8 @@ import 'package:puppeteer/puppeteer.dart';
 import 'package:http/http.dart' as http;
 import '../config/app_config.dart';
 import '../models/booking_info.dart';
+import 'booking_attempt_journal.dart';
+import 'thsr_booking_page_parser.dart';
 
 /// Browser-based THSR service using Puppeteer.
 /// Bypasses anti-bot protection by using a real Chrome browser.
@@ -16,6 +18,8 @@ class ThsrBrowserService {
   Browser? _browser;
   Page? _page;
   final String openAiApiKey;
+  final BookingAttemptJournal attemptJournal;
+  bool _finalBookingSubmissionAttempted = false;
 
   // Station code mapping
   static const Map<String, String> stationCodes = {
@@ -35,8 +39,11 @@ class ThsrBrowserService {
 
   /// Create a new ThsrBrowserService.
   /// If no API key is provided, uses the default from AppConfig.
-  ThsrBrowserService({String? openAiApiKey})
-      : openAiApiKey = openAiApiKey ?? AppConfig.openAiApiKey;
+  ThsrBrowserService({
+    String? openAiApiKey,
+    BookingAttemptJournal? attemptJournal,
+  }) : openAiApiKey = openAiApiKey ?? AppConfig.openAiApiKey,
+       attemptJournal = attemptJournal ?? BookingAttemptJournal.localAppData();
 
   /// Initialize browser instance
   Future<void> init({bool headless = true}) async {
@@ -71,16 +78,17 @@ class ThsrBrowserService {
     final toCode = stationCodes[info.toStation];
 
     if (fromCode == null || toCode == null) {
-      return BookingResult(
-        success: false,
-        message: 'Invalid station name',
-      );
+      return BookingResult(success: false, message: 'Invalid station name');
     }
 
     try {
       // Navigate to booking page
       print('[Browser] Navigating to THSR...');
-      await _page!.goto(bookingUrl, wait: Until.networkIdle, timeout: Duration(seconds: 30));
+      await _page!.goto(
+        bookingUrl,
+        wait: Until.networkIdle,
+        timeout: Duration(seconds: 30),
+      );
 
       // Accept cookie policy if shown
       try {
@@ -91,7 +99,10 @@ class ThsrBrowserService {
         }
       } catch (_) {}
 
-      await _page!.waitForSelector('#BookingS1Form', timeout: Duration(seconds: 10));
+      await _page!.waitForSelector(
+        '#BookingS1Form',
+        timeout: Duration(seconds: 10),
+      );
 
       // Fill form
       print('[Browser] Filling booking form...');
@@ -106,34 +117,44 @@ class ThsrBrowserService {
 
       // Date
       final dateStr = _formatDate(info.travelDate);
-      await _page!.evaluate('''(dateStr) => {
+      await _page!.evaluate(
+        '''(dateStr) => {
         const dateInput = document.getElementById('toTimeInputField');
         dateInput.value = dateStr;
         dateInput.dispatchEvent(new Event('change', { bubbles: true }));
         if (dateInput._flatpickr) {
           dateInput._flatpickr.setDate(dateStr, true);
         }
-      }''', args: [dateStr]);
+      }''',
+        args: [dateStr],
+      );
 
       // Train number
       final trainInput = await _page!.$('input[name="toTrainIDInputField"]');
       await trainInput?.click();
-      await trainInput?.type(info.trainNumber, delay: Duration(milliseconds: 80));
+      await trainInput?.type(
+        info.trainNumber,
+        delay: Duration(milliseconds: 80),
+      );
 
       // Ticket count
       final ticketCount = info.ticketQuantities.total;
-      await _page!.select(
-        'select[name="ticketPanel:rows:0:ticketAmount"]',
-        ['${ticketCount}F'],
-      );
+      await _page!.select('select[name="ticketPanel:rows:0:ticketAmount"]', [
+        '${ticketCount}F',
+      ]);
 
-      print('[Browser] Form filled: ${info.fromStation}→${info.toStation}, $dateStr, Train ${info.trainNumber}');
+      print(
+        '[Browser] Form filled: ${info.fromStation}→${info.toStation}, $dateStr, Train ${info.trainNumber}',
+      );
 
       // Capture and recognize CAPTCHA
       print('[Browser] Processing CAPTCHA...');
       final captchaImg = await _page!.$('#BookingS1Form_homeCaptcha_passCode');
       if (captchaImg == null) {
-        return BookingResult(success: false, message: 'CAPTCHA image not found');
+        return BookingResult(
+          success: false,
+          message: 'CAPTCHA image not found',
+        );
       }
 
       final captchaBytes = await captchaImg.screenshot();
@@ -159,7 +180,10 @@ class ThsrBrowserService {
       print('[Browser] Submitting...');
       await Future.wait([
         _page!.click('#SubmitButton'),
-        _page!.waitForNavigation(wait: Until.networkIdle, timeout: Duration(seconds: 30)),
+        _page!.waitForNavigation(
+          wait: Until.networkIdle,
+          timeout: Duration(seconds: 30),
+        ),
       ]);
 
       // Analyze result
@@ -168,24 +192,36 @@ class ThsrBrowserService {
 
       // Check for CAPTCHA error
       if (content.contains('驗證碼錯誤') || content.contains('驗證碼輸入錯誤')) {
-        return BookingResult(success: false, message: 'CAPTCHA incorrect', shouldRetry: true);
+        return BookingResult(
+          success: false,
+          message: 'CAPTCHA incorrect',
+          shouldRetry: true,
+        );
       }
 
       // Check for no tickets
-      if (content.contains('已額滿') || content.contains('無票') || content.contains('查無資料')) {
+      if (content.contains('已額滿') ||
+          content.contains('無票') ||
+          content.contains('查無資料')) {
         return BookingResult(success: false, message: 'No tickets available');
       }
 
       // Check for success
-      if (content.contains('BookingS2') || content.contains('BookingS3') ||
-          content.contains('確認車次') || content.contains('訂位明細') ||
-          content.contains('取票人資訊') || content.contains('TWD') ||
-          url.contains('BookingS2') || url.contains('BookingS3')) {
+      if (content.contains('BookingS2') ||
+          content.contains('BookingS3') ||
+          content.contains('確認車次') ||
+          content.contains('訂位明細') ||
+          content.contains('取票人資訊') ||
+          content.contains('TWD') ||
+          url.contains('BookingS2') ||
+          url.contains('BookingS3')) {
         print('[Browser] Success! Tickets available');
 
         // Extract train info
         final priceMatch = RegExp(r'TWD\s*(\d+)').firstMatch(content);
-        final timeMatch = RegExp(r'(\d{2}:\d{2})\s*[-–]\s*(\d{2}:\d{2})').firstMatch(content);
+        final timeMatch = RegExp(
+          r'(\d{2}:\d{2})\s*[-–]\s*(\d{2}:\d{2})',
+        ).firstMatch(content);
 
         return BookingResult(
           success: true,
@@ -202,69 +238,291 @@ class ThsrBrowserService {
       return BookingResult(success: false, message: 'Unknown result');
     } catch (e) {
       print('[Browser] Error: $e');
-      return BookingResult(success: false, message: e.toString());
+      return BookingResult(
+        success: false,
+        transientFailure: true,
+        message: e.toString(),
+      );
     }
   }
 
   /// Complete the booking with passenger info
   Future<BookingResult> completeBooking(BookingInfo info) async {
-    if (_page == null) {
+    final page = _page;
+    if (page == null) {
       return BookingResult(success: false, message: 'No active session');
     }
 
-    try {
-      // Enter passenger ID
-      final idInput = await _page!.$('input[name="dummyId"]');
-      if (idInput != null) {
-        await idInput.type(info.idNumber, delay: Duration(milliseconds: 50));
-      }
-
-      // Enter phone if provided
-      if (info.phone != null && info.phone!.isNotEmpty) {
-        final phoneInput = await _page!.$('input[name="dummyPhone"]');
-        if (phoneInput != null) {
-          await phoneInput.type(info.phone!, delay: Duration(milliseconds: 50));
-        }
-      }
-
-      // Enter email if provided
-      if (info.email != null && info.email!.isNotEmpty) {
-        final emailInput = await _page!.$('input[name="email"]');
-        if (emailInput != null) {
-          await emailInput.type(info.email!, delay: Duration(milliseconds: 50));
-        }
-      }
-
-      // Check agreement
-      final agreeCheckbox = await _page!.$('input[name="agree"]');
-      if (agreeCheckbox != null) {
-        await agreeCheckbox.click();
-      }
-
-      // Submit
-      final submitBtn = await _page!.$('input[type="submit"]');
-      if (submitBtn != null) {
-        await Future.wait([
-          submitBtn.click(),
-          _page!.waitForNavigation(wait: Until.networkIdle, timeout: Duration(seconds: 30)),
-        ]);
-      }
-
-      // Check for booking code
-      final content = await _page!.content ?? '';
-
-      if (content.contains('pnr-code') || content.contains('訂位代號')) {
-        final codeMatch = RegExp(r'(\d{8})').firstMatch(content);
+    final recovery = await attemptJournal.read();
+    if (recovery != null) {
+      final fingerprint = attemptJournal.fingerprint(info);
+      if (recovery.isCompleted && recovery.fingerprint == fingerprint) {
         return BookingResult(
           success: true,
-          bookingCode: codeMatch?.group(1),
+          bookingCode: recovery.bookingCode,
+          message: 'Recovered completed booking',
+        );
+      }
+      if (recovery.requiresManualReview) {
+        return BookingResult(
+          success: false,
+          requiresManualReview: true,
+          message:
+              'A previous final submission has an uncertain result. Check THSR before trying again.',
+        );
+      }
+    }
+
+    if (_finalBookingSubmissionAttempted) {
+      return BookingResult(
+        success: false,
+        requiresManualReview: true,
+        message:
+            'A final booking submission was already attempted. Check THSR before trying again.',
+      );
+    }
+
+    try {
+      var content = await page.content ?? '';
+      final existingCode = ThsrBookingPageParser.extractBookingCode(content);
+      if (existingCode != null) {
+        return BookingResult(
+          success: true,
+          bookingCode: existingCode,
           message: 'Booking completed',
         );
       }
 
-      return BookingResult(success: false, message: 'Booking confirmation not found');
+      if (!ThsrBookingPageParser.isPassengerInfoPage(content)) {
+        return BookingResult(
+          success: false,
+          message:
+              'Passenger information page not found; booking was not submitted.',
+        );
+      }
+
+      await _fillPassengerDetails(info);
+
+      // Some THSR sessions expose a separate TGo/member validation submit.
+      // Use the live form controls instead of constructing a Wicket URL.
+      final validationSelector = await _prepareSubmitTarget(validation: true);
+      if (validationSelector != null) {
+        await _clickAndSettle(validationSelector);
+        content = await page.content ?? '';
+
+        final codeAfterValidation = ThsrBookingPageParser.extractBookingCode(
+          content,
+        );
+        if (codeAfterValidation != null) {
+          return BookingResult(
+            success: true,
+            bookingCode: codeAfterValidation,
+            message: 'Booking completed',
+          );
+        }
+
+        final validationErrors = ThsrBookingPageParser.extractValidationErrors(
+          content,
+        );
+        if (validationErrors.isNotEmpty) {
+          return BookingResult(
+            success: false,
+            message: validationErrors.join(' '),
+          );
+        }
+
+        if (ThsrBookingPageParser.indicatesNoTickets(content)) {
+          return BookingResult(
+            success: false,
+            safeToRetry: true,
+            message: 'Ticket was no longer available. Monitoring can continue.',
+          );
+        }
+
+        if (!ThsrBookingPageParser.isPassengerInfoPage(content)) {
+          return BookingResult(
+            success: false,
+            requiresManualReview: true,
+            message:
+                'THSR left the passenger page after validation, but no booking code was found. Check THSR before retrying.',
+          );
+        }
+
+        // The validation round-trip can replace every form element.
+        await _fillPassengerDetails(info);
+      }
+
+      final confirmationSelector = await _prepareSubmitTarget(
+        validation: false,
+      );
+      if (confirmationSelector == null) {
+        return BookingResult(
+          success: false,
+          message: 'Final booking button not found; booking was not submitted.',
+        );
+      }
+
+      // From this point onward, an exception or unrecognized response is
+      // ambiguous: the server may have accepted the reservation.
+      await attemptJournal.markFinalSubmissionStarted(info);
+      _finalBookingSubmissionAttempted = true;
+      await _clickAndSettle(confirmationSelector);
+      content = await page.content ?? '';
+
+      final bookingCode = ThsrBookingPageParser.extractBookingCode(content);
+      if (bookingCode != null) {
+        try {
+          await attemptJournal.markCompleted(info, bookingCode);
+        } catch (_) {
+          // The PNR is authoritative even if updating local recovery fails.
+        }
+        return BookingResult(
+          success: true,
+          bookingCode: bookingCode,
+          message: 'Booking completed',
+        );
+      }
+
+      final errors = ThsrBookingPageParser.extractValidationErrors(content);
+      await _markNeedsAttentionBestEffort(info);
+      return BookingResult(
+        success: false,
+        requiresManualReview: true,
+        message: errors.isEmpty
+            ? 'Final submission was sent, but no booking code was found. Check THSR before retrying.'
+            : 'Final submission returned: ${errors.join(' ')} Check THSR before retrying.',
+      );
     } catch (e) {
-      return BookingResult(success: false, message: e.toString());
+      if (_finalBookingSubmissionAttempted) {
+        await _markNeedsAttentionBestEffort(info);
+      }
+      return BookingResult(
+        success: false,
+        requiresManualReview: _finalBookingSubmissionAttempted,
+        message: _finalBookingSubmissionAttempted
+            ? 'Final submission may have reached THSR, but confirmation failed: $e. Check THSR before retrying.'
+            : 'Booking was not submitted: $e',
+      );
+    }
+  }
+
+  Future<void> _markNeedsAttentionBestEffort(BookingInfo info) async {
+    try {
+      await attemptJournal.markNeedsAttention(info);
+    } catch (_) {
+      // Keep the in-memory lock even when disk persistence is unavailable.
+    }
+  }
+
+  Future<void> _fillPassengerDetails(BookingInfo info) async {
+    await _replaceInputValue(
+      'input[name="dummyId"]',
+      info.idNumber,
+      required: true,
+    );
+    await _replaceInputValue('input[name="dummyPhone"]', info.phone ?? '');
+    await _replaceInputValue('input[name="email"]', info.email ?? '');
+    await _ensureChecked('input[name="agree"]');
+  }
+
+  Future<void> _replaceInputValue(
+    String selector,
+    String value, {
+    bool required = false,
+  }) async {
+    final found = await _page!.evaluate<bool>(
+      '''(selector, value) => {
+        const input = document.querySelector(selector);
+        if (!input) return false;
+        input.focus();
+        input.value = value;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      }''',
+      args: [selector, value],
+    );
+
+    if (required && found != true) {
+      throw StateError('Required field not found: $selector');
+    }
+  }
+
+  Future<void> _ensureChecked(String selector) async {
+    await _page!.evaluate<void>(
+      '''(selector) => {
+        const input = document.querySelector(selector);
+        if (!input || input.checked) return;
+        input.click();
+      }''',
+      args: [selector],
+    );
+  }
+
+  /// Marks one live BookingS3 submit control and returns a selector for it.
+  /// The validation control is optional. The confirmation control explicitly
+  /// excludes back/cancel and member-check actions.
+  Future<String?> _prepareSubmitTarget({required bool validation}) async {
+    return _page!.evaluate<String?>(
+      '''(validation) => {
+        const form = document.querySelector(
+          '#BookingS3Form, form[name="BookingS3Form"], form[action*="BookingS3Form"]'
+        );
+        if (!form) return null;
+
+        const controls = Array.from(form.querySelectorAll(
+          'button[type="submit"], input[type="submit"], button:not([type])'
+        )).filter((element) => {
+          const style = window.getComputedStyle(element);
+          return !element.disabled && style.display !== 'none' &&
+              style.visibility !== 'hidden';
+        });
+
+        const details = controls.map((element) => {
+          const text = `\${element.innerText || ''} \${element.value || ''}`.trim();
+          const name = (element.name || '').toLowerCase();
+          const value = (element.value || '').toLowerCase();
+          const isBack = /返回|上一步|取消|重新查詢|back|cancel/i.test(text) ||
+              /backhome|goback/.test(name);
+          const isValidation = name === 'memberact' || value === 'check' ||
+              (/(tgo|會員)/i.test(text) && /檢核|驗證|確認|check/i.test(text));
+          return { element, text, isBack, isValidation };
+        }).filter((item) => !item.isBack);
+
+        let target;
+        if (validation) {
+          target = details.find((item) => item.isValidation);
+        } else {
+          const candidates = details.filter((item) => !item.isValidation);
+          target = candidates.find((item) =>
+            /確認訂位|完成訂位|確認送出|送出訂位|立即訂位|confirm|submit/i.test(item.text)
+          ) || candidates[candidates.length - 1];
+        }
+
+        document.querySelectorAll('[data-hermes-submit-target]')
+            .forEach((element) => element.removeAttribute('data-hermes-submit-target'));
+        if (!target) return null;
+
+        const marker = validation ? 'validation' : 'confirmation';
+        target.element.setAttribute('data-hermes-submit-target', marker);
+        return `[data-hermes-submit-target="\${marker}"]`;
+      }''',
+      args: [validation],
+    );
+  }
+
+  Future<void> _clickAndSettle(String selector) async {
+    final navigation = _page!.waitForNavigation(
+      wait: Until.networkIdle,
+      timeout: const Duration(seconds: 20),
+    );
+
+    await _page!.click(selector);
+    try {
+      await navigation;
+    } catch (_) {
+      // Wicket may update or validate the page without a full navigation.
+      await Future.delayed(const Duration(milliseconds: 800));
     }
   }
 
@@ -292,13 +550,12 @@ class ThsrBrowserService {
               'content': [
                 {
                   'type': 'text',
-                  'text': 'This is a CAPTCHA image with 4 alphanumeric characters. Read the characters carefully - they may be distorted or have lines through them. Common confusions: 0/O, 1/I/L, 5/S, 8/B, 2/Z. Return ONLY the 4 characters in UPPERCASE with no spaces or punctuation.',
+                  'text':
+                      'This is a CAPTCHA image with 4 alphanumeric characters. Read the characters carefully - they may be distorted or have lines through them. Common confusions: 0/O, 1/I/L, 5/S, 8/B, 2/Z. Return ONLY the 4 characters in UPPERCASE with no spaces or punctuation.',
                 },
                 {
                   'type': 'image_url',
-                  'image_url': {
-                    'url': 'data:image/png;base64,$base64Image',
-                  },
+                  'image_url': {'url': 'data:image/png;base64,$base64Image'},
                 },
               ],
             },
@@ -348,6 +605,9 @@ class BookingResult {
   final String? bookingCode;
   final List<int>? captchaImage;
   final Map<String, String?>? trainInfo;
+  final bool safeToRetry;
+  final bool requiresManualReview;
+  final bool transientFailure;
 
   BookingResult({
     required this.success,
@@ -357,5 +617,8 @@ class BookingResult {
     this.bookingCode,
     this.captchaImage,
     this.trainInfo,
+    this.safeToRetry = false,
+    this.requiresManualReview = false,
+    this.transientFailure = false,
   });
 }

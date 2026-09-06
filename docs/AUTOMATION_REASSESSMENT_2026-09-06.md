@@ -1,0 +1,377 @@
+# THSR Automation Reassessment and Astra Review Handoff
+
+Date: 2026-09-06 (Asia/Taipei)
+
+Status: implementation checkpoint; offline-tested, not live-booking verified
+
+## Primary Astra review objective
+
+The primary review target is unattended-operation safety and duplicate-booking
+prevention. CAPTCHA accuracy and anti-bot compatibility are secondary inputs
+only insofar as they can create timeouts, unexpected pages, or ambiguous
+transaction results.
+
+The intended guarantee must be described precisely:
+
+- Hermes cannot provide server-side exactly-once booking because THSR does not
+  expose an idempotency key or a booking-status reconciliation API to this app.
+- Hermes instead aims for **at-most-once automatic final submission** within its
+  durable local state, followed by **manual reconciliation** whenever the final
+  result is not authoritative.
+- Availability queries and known pre-submit failures may retry. An attempted
+  final submit may never retry automatically unless the user first checks the
+  official THSR booking record and explicitly clears the local safety lock.
+
+Astra should attempt to find every code path, process race, persistence failure,
+or UI action that can violate those statements.
+
+## 1. Executive summary
+
+Hermes is a Flutter Windows desktop application intended to monitor Taiwan High
+Speed Rail (THSR) availability and reserve a ticket. The repository already
+contained both direct HTTP experiments and Puppeteer-based browser automation.
+Historical notes claimed that the browser route reached `BookingS3`, but the
+retained tests did not prove that a reservation was created or that an actual
+PNR was captured.
+
+The current change set focuses on the two parts that can be made safer without
+claiming to defeat THSR anti-automation controls:
+
+1. Complete the passenger-information flow using the live Wicket form controls,
+   distinguish optional validation from final submission, and extract a PNR only
+   from PNR-specific page content.
+2. Add unattended-operation safeguards: bounded retry/backoff, an explicit
+   manual-review state, and a durable pre-submit journal that prevents a crash or
+   lost response from causing an automatic duplicate reservation.
+
+CAPTCHA automation is **not certified by this work**. A legacy OpenAI image call
+already exists in `thsr_browser_service.dart`, but it was neither improved nor
+validated here. The application must treat CAPTCHA failure, a challenge page,
+or a changed site flow as a stop condition rather than escalating retries.
+
+No real reservation was submitted during this work. No API key, HAR payload,
+passenger ID, phone number, email address, browser cookie, or CAPTCHA image was
+read or added to the commit.
+
+## 2. Repository and historical evidence
+
+The actual THSR project is `E:\workplace\Hermes`, not the Mercurius workspace.
+It is a Flutter project with Windows runner output and THSR-specific services.
+
+Relevant historical commits include:
+
+- `7f4c8ad` - automatic CAPTCHA recognition using a Vision API
+- `2d3e3f1` - automatic CAPTCHA support on the monitor screen
+- `c938a2c` - browser-based THSR booking service
+- `f30c943` - switch booking service to browser automation
+- `754d416` - simplify UI for automatic CAPTCHA handling
+- `cb6b4be` - THSR API integration tests
+
+Important evidence limitations:
+
+- `FEATURES.md` claims successful CAPTCHA recognition, ticket discovery, and a
+  transition to `BookingS3`, but the referenced browser test files are not in
+  the repository.
+- The retained integration test uses the dummy CAPTCHA value `TEST`; it does not
+  assert a successful query, final submit, or PNR.
+- Existing Windows executables predate the browser-automation commits, so they
+  are not evidence that the current browser flow works.
+- The older feature notes call `BookingS3` a confirmation page. The HAR analysis
+  correctly describes `BookingS3` as passenger information and `BookingS4` as
+  the final confirmation page containing the PNR.
+
+## 3. Live-site observations from 2026-09-06
+
+A browser could load `https://irs.thsrc.com.tw/IMINT/`, select stations and time,
+and submit the initial form. Submitting without a CAPTCHA produced the expected
+server-side CAPTCHA error.
+
+Observed characteristics:
+
+- Apache Wicket session state, including a `JSESSIONID` in the navigation URL
+- dynamically generated form actions
+- a per-session CAPTCHA resource
+- Akamai-related client scripts and sensor resources
+- current search-mode values `radio31` (time) and `radio33` (train number)
+- five visible ticket-quantity rows on the current form
+
+The legacy direct-HTTP implementation still uses older values such as
+`radio16X` and `radio17X`, constructs Wicket counters manually, and sends a
+sixth ticket row. It should be considered stale until separately repaired and
+tested. The browser route remains the selected implementation path.
+
+There is no public consumer booking API documented for this use case. Official
+THSR material describes anti-robot controls and abnormal-source blocking. A
+low-frequency, single-user workload lowers volume-related risk but does not
+remove per-request CAPTCHA, session, behavioral, or site-change risk.
+
+## 4. Why a durable safety lock is required
+
+The lock is not based on evidence that THSR intentionally crashes the client.
+It addresses a standard ambiguous-result window in any external transaction:
+
+1. Hermes records `finalSubmissionStarted` locally.
+2. Hermes clicks the final THSR booking submit control.
+3. THSR may create the reservation.
+4. Before Hermes receives or parses the PNR, Chrome can exit, Windows can
+   restart, the network can drop, the request can time out, or THSR can return
+   an unexpected page.
+5. On restart, retrying as though nothing happened could create another
+   reservation.
+
+Only the irreversible final submit is protected this way. Availability checks
+and pre-submit validation can be retried when their outcomes are known to be
+safe.
+
+### 4.1 Safety invariants
+
+The implementation is intended to preserve all of these invariants:
+
+1. The final submit control is never clicked until
+   `markFinalSubmissionStarted` has completed successfully.
+2. Once `finalSubmissionStarted` is durable, no automatic path may submit that
+   booking again, navigate into a fresh attempt, or silently expire the lock.
+3. A final response is successful only when an authoritative eight-digit PNR is
+   extracted from PNR-specific content.
+4. A timeout, browser exit, unexpected redirect, parser failure, or persistence
+   error after the final click becomes `needsAttention`, never ordinary retry.
+5. A completed PNR survives restart until the user acknowledges it.
+6. An uncertain lock is cleared only after an explicit user action that tells
+   the user to check the official THSR record first.
+7. Timers cannot overlap availability checks or run while the service is stopped.
+8. Corrupt recovery state fails closed: it blocks automatic booking.
+
+### 4.2 Interruption and ambiguity matrix
+
+| Interruption point | Server may have booked? | Required recovery behavior |
+|---|---:|---|
+| Before the journal write | No final request sent | Safe failure; no booking retry in the same call |
+| After journal write, before click | No | Keep a conservative lock; manual review may clear it |
+| During click/request transmission | Unknown | Keep `finalSubmissionStarted`/`needsAttention`; never auto-retry |
+| Server commits, response is lost | Yes | Keep lock and require official-record reconciliation |
+| Response arrives, PNR parsing fails | Yes | Mark `needsAttention`; never treat as sold out or retryable |
+| PNR parsed, completed-journal write fails | Yes, PNR known in memory | Show success if possible; after a crash, fail closed on the older lock |
+| Completed journal written, UI not updated | Yes | Recover and display the stored PNR on restart |
+| User acknowledges a displayed PNR | Yes, user has seen outcome | Clear recovery state and permit a future intentional attempt |
+| User clears an uncertain lock | Unknown, but user attests to checking | Permit a future attempt; UI warning must remain explicit |
+
+The intentionally conservative case is a journal written before a click that
+never reached THSR. It can cause a false-positive manual review, but that is
+preferable to an automatic duplicate reservation.
+
+### 4.3 Current threat and failure model
+
+In-scope interruption sources include an application exception, Chrome process
+exit, Windows restart or update, sleep/resume disruption, network loss, request
+timeout, THSR 5xx response, Wicket session expiration, anti-bot challenge page,
+DOM change, and PNR parser mismatch. None of these is assumed to be deliberate
+client crashing by THSR.
+
+The current journal protects sequential restarts in one application workflow.
+It does not yet protect two Hermes processes that start concurrently, nor can it
+reconcile directly with THSR after an ambiguous result.
+
+The durable journal is written before the final click. If a PNR is captured, it
+is updated to `completed`. If the final response is ambiguous, it becomes
+`needsAttention`. Both `finalSubmissionStarted` and `needsAttention` block
+automatic resubmission across application restarts.
+
+## 5. Implementation details
+
+### 5.1 Booking and PNR
+
+Files:
+
+- `lib/services/thsr_browser_service.dart`
+- `lib/services/thsr_booking_page_parser.dart`
+- `test/services/thsr_booking_page_parser_test.dart`
+
+Changes:
+
+- Verify that the current page actually contains `BookingS3Form` and
+  `dummyId` before entering passenger data.
+- Replace input values and dispatch normal `input` and `change` events.
+- Identify an optional TGo/member validation submit separately from the final
+  booking submit.
+- Use controls from the live form rather than synthesizing a Wicket URL.
+- Exclude back, cancel, and member-check controls from final-submit selection.
+- Treat the point after final submit as ambiguous unless an authoritative PNR
+  is found.
+- Extract a booking code only from `.pnr-code`, explicit PNR data attributes,
+  or text adjacent to a booking-reference label.
+- Reject unrelated eight-digit numbers and malformed PNR values.
+
+Known limitation: final-submit selection remains a text/name-based heuristic
+because a current authenticated `BookingS3` DOM snapshot was not captured. It
+must be inspected in a user-supervised dry run before a real reservation test.
+
+### 5.2 Cross-restart recovery and duplicate prevention
+
+Files:
+
+- `lib/services/booking_attempt_journal.dart`
+- `test/services/booking_attempt_journal_test.dart`
+- `lib/models/booking_status.dart`
+- `lib/screens/monitor_screen.dart`
+
+Changes:
+
+- Store the journal under Windows Local App Data, with a temporary-file write
+  before replacement.
+- Store only a one-way itinerary fingerprint, phase, timestamp, and successful
+  PNR. Passenger identity and credentials are excluded.
+- Treat corrupt or partially written state conservatively as manual review.
+- Recover a completed PNR for the same itinerary after restart.
+- Block any unresolved final submission, including when a different itinerary
+  is selected, until the user checks official THSR records.
+- Require an explicit UI acknowledgement before clearing an uncertain-result
+  safety lock.
+
+Known limitation: the journal prevents normal sequential duplicates and restart
+duplicates, but it is not yet a cross-process mutex. Two concurrently launched
+Hermes instances could still race. A single-instance application guard or an
+OS-level lock should be considered before unattended deployment.
+
+### 5.3 Bounded unattended retry
+
+Files:
+
+- `lib/services/monitor_retry_policy.dart`
+- `test/services/monitor_retry_policy_test.dart`
+- `lib/services/booking_service.dart`
+
+Changes:
+
+- Replace `Timer.periodic` with a one-shot timer scheduled only after the current
+  attempt finishes, preventing overlapping browser operations.
+- Use a 30-second normal interval rather than the previous fixed 10 seconds.
+- Exponentially back off transient failures up to five minutes.
+- Stop after five consecutive network/browser failures.
+- Stop for manual review after three consecutive CAPTCHA failures.
+- Stop immediately on unexpected/manual-review page states.
+- Continue monitoring only when a result is explicitly classified safe to retry.
+
+## 6. Test and build evidence
+
+Successful checks:
+
+- PNR/parser tests: valid PNR elements, labelled PNR, unrelated eight-digit
+  rejection, malformed-code rejection, passenger-form detection, sold-out
+  detection, and validation-message extraction.
+- Journal tests: pre-submit persistence, completed PNR recovery, identity-free
+  fingerprinting, itinerary differentiation, corrupt-state blocking,
+  interrupted temporary-file recovery, invalid-PNR rejection, and clearing.
+- Retry-policy tests: base interval, exponential delay, maximum cap,
+  non-positive input, and configuration copying.
+- Model and widget tests were also run successfully.
+- Latest focused test run: 21/21 passed.
+- Earlier combined model/parser/journal/widget run: 37/37 passed before the
+  additional invalid-PNR test was added.
+- Static analysis of the newly added unattended modules: no issues.
+
+The browser service still reports pre-existing lints for production `print`
+calls and unnecessary null checks. There were no new compiler errors from the
+feature work.
+
+Windows build status:
+
+- `flutter build windows --debug` currently fails in the pre-existing
+  `rhttp_plus` Cargokit target.
+- `rhttp_plus` belongs to an uncommitted TLS-fingerprint experiment and requires
+  a Rust toolchain that is not installed on this machine.
+- The new Dart feature code compiles through the Flutter test runner.
+- Do not silently delete the TLS experiment. Decide explicitly whether to
+  remove `rhttp_plus` from the main application dependency graph or install and
+  support Rust.
+
+## 7. CAPTCHA status and boundary
+
+`thsr_browser_service.dart` already contains a legacy call to OpenAI Chat
+Completions with an image. `AppConfig.openAiModel` is currently `gpt-4o`, while
+older notes mention `gpt-4o-mini`. These claims and configurations are
+inconsistent.
+
+This change set does not claim CAPTCHA accuracy and does not validate automated
+CAPTCHA solving. Even if a vision-capable model can read ordinary images, that
+does not establish reliable CAPTCHA performance or authorization to bypass a
+site control. For production design, CAPTCHA handling should be a replaceable
+provider with bounded failure, explicit user/authorized fallback, and no
+anti-bot evasion escalation.
+
+Astra should assess the architecture around the provider boundary, error
+classification, and safe handoff. It should not assume that increasing retry
+frequency or stealth flags is an acceptable solution.
+
+## 8. Security and privacy findings not fixed in this commit
+
+- `gpt_key.txt` is a plaintext local secret mechanism. Prefer Windows Credential
+  Manager or another OS-backed secret store.
+- Some direct HTTP/TLS experiments disable certificate validation. Production
+  code must not use permissive certificate callbacks.
+- Some experimental logging can expose session URLs or cookies. Logs should be
+  structured and redacted.
+- `irs.thsrc.com.tw.har` may contain personal/session data. It was intentionally
+  not opened during this work and must not be committed.
+- The legacy Chrome 120 user-agent string and automation flags are stale.
+  Updating them to evade detection is not part of this feature.
+
+## 9. Astra review checklist
+
+Review the committed diff and this document. Treat the following as the primary
+review, in order:
+
+1. Can any path after a durable `finalSubmissionStarted`, or after the final
+   click, return to monitoring, clear state implicitly, or submit twice?
+2. Is the journal write ordered strictly before the final click, and does every
+   ambiguous final outcome preserve a durable manual-review state?
+3. What happens if journal creation, temporary-file replacement, deletion,
+   rename, completed-state persistence, or recovery parsing fails at each line?
+4. Can two application windows/processes, two timers, re-entrant UI actions, or
+   restart timing bypass the at-most-once automatic-submit guarantee?
+5. Can UI acknowledgement clear a lock without sufficient evidence that the
+   user reconciled the result with official THSR records?
+6. Can a false-positive PNR parse incorrectly mark an attempt completed, or can
+   a valid `BookingS4` PNR be missed and leave an avoidable ambiguous state?
+7. Does one-shot scheduling actually prevent overlap across success, sold-out,
+   CAPTCHA, transient network, thrown exception, stop, and dispose paths?
+8. Can an outcome currently classified `safeToRetry` have reached the final
+   submit or created a reservation?
+
+Then review these secondary questions:
+
+9. Does PNR parsing exclude plausible false positives while accepting the
+   actual `BookingS4` markup?
+10. Can the submit-control heuristic click a back, validation, or unrelated
+   button on a changed `BookingS3` page?
+11. Are sold-out, CAPTCHA, network, anti-bot/challenge, validation, and ambiguous
+   final-submit outcomes classified correctly?
+12. What is the safest resolution for the `rhttp_plus`/Rust build blocker while
+   preserving the TLS experiment?
+13. What minimum changes are required for a supervised dry run that stops
+    before final submission?
+
+Review constraints:
+
+- Do not perform a real booking or click a final external submit without
+  explicit action-time user confirmation.
+- Do not read `gpt_key.txt` or the HAR file.
+- Preserve unrelated working-tree changes, especially `FEATURES.md`,
+  `pubspec.yaml`, `pubspec.lock`, generated plugin files, and TLS experiments.
+- Do not treat a successful transition to `BookingS3` as a completed booking.
+- Do not claim full unattended readiness until live `BookingS3`/`BookingS4`
+  behavior and Windows packaging are verified.
+
+## 10. Recommended next steps
+
+1. Have Astra perform a read-only review of the commit and produce findings by
+   severity with file/line references.
+2. Resolve the Windows build choice: detach `rhttp_plus` from the main browser
+   build or install/support Rust for the experiment.
+3. Add a supervised dry-run mode that reaches `BookingS3`, records a redacted DOM
+   fixture, verifies selectors, and stops before final submit.
+4. Add fixture tests using that current redacted `BookingS3` and `BookingS4` HTML.
+5. Add a single-instance Windows guard before unattended operation.
+6. Replace plaintext API-key storage and remove permissive TLS callbacks from any
+   production path.
+7. Only after the above, perform one explicitly confirmed, user-supervised live
+   reservation and verify the returned PNR against official THSR records.
