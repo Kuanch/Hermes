@@ -108,6 +108,59 @@ void main() {
 
       expect(ThsrBookingPageParser.extractBookingCode(html), isNull);
     });
+
+    test('ignores confirmation and PNR text inside scripts', () {
+      const html = '''
+        <html><body>
+          <script>
+            window.example = 'Booking completed; PNR 12345678';
+          </script>
+        </body></html>
+      ''';
+
+      expect(ThsrBookingPageParser.extractBookingCode(html), isNull);
+    });
+
+    test('rejects a PNR contained only in a hidden descendant', () {
+      const html = '''
+        <main id="BookingS4">
+          <div class="pnr-code"><span hidden>12345678</span></div>
+        </main>
+      ''';
+
+      expect(ThsrBookingPageParser.extractBookingCode(html), isNull);
+    });
+
+    test('validates the complete visible PNR field', () {
+      const html = '''
+        <main id="BookingS4">
+          <div class="pnr-code">A<span>12345678</span>B</div>
+        </main>
+      ''';
+
+      expect(ThsrBookingPageParser.extractBookingCode(html), isNull);
+    });
+
+    test('rejects punctuated example text in confirmation context', () {
+      const html = '''
+        <section class="booking-confirmation">
+          <p>Example: PNR 12345678</p>
+        </section>
+      ''';
+
+      expect(ThsrBookingPageParser.extractBookingCode(html), isNull);
+    });
+
+    test('negative confirmation prose cannot establish page context', () {
+      const html = '''
+        <html><body>
+          <p>Booking completed: no</p>
+          <p>Example: PNR 12345678</p>
+        </body></html>
+      ''';
+
+      expect(ThsrBookingPageParser.extractBookingCode(html), isNull);
+    });
   });
 
   group('ThsrBookingPageParser page classification', () {
@@ -122,6 +175,17 @@ void main() {
       expect(ThsrBookingPageParser.isPassengerInfoPage(html), isTrue);
     });
 
+    test('rejects a submit control masquerading as agreement input', () {
+      const html = '''
+        <form id="BookingS3Form">
+          <input name="dummyId" type="text" />
+          <input name="agree" type="submit" value="Agree and book" />
+        </form>
+      ''';
+
+      expect(ThsrBookingPageParser.isPassengerInfoPage(html), isFalse);
+    });
+
     test('rejects a page without the passenger fields', () {
       const html = '<html><body>BookingS3Form</body></html>';
 
@@ -129,9 +193,25 @@ void main() {
     });
 
     test('detects sold-out responses', () {
-      const html = '<div class="message">很抱歉，本車次已額滿</div>';
+      const html = '''
+        <form id="BookingS1Form">
+          <div class="message">很抱歉，本車次已額滿</div>
+        </form>
+      ''';
 
       expect(ThsrBookingPageParser.indicatesNoTickets(html), isTrue);
+    });
+
+    test('raw or hidden sold-out keywords are not retryable evidence', () {
+      const html = '''
+        <form id="BookingS1Form">
+          <script>window.messages = {'soldOut': '已額滿', 'none': '無票'};</script>
+          <div hidden class="message">查無資料</div>
+        </form>
+        <div class="message">本頁說明「無票」一詞的定義</div>
+      ''';
+
+      expect(ThsrBookingPageParser.indicatesNoTickets(html), isFalse);
     });
   });
 

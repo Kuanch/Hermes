@@ -245,7 +245,12 @@ void main() {
     );
 
     expect(await service.acknowledgeOutcome(), isFalse);
+    expect(service.hasOutcomeToAcknowledge, isFalse);
     expect(service.status.state, BookingState.needsAttention);
+    expect((await journal.read())!.attemptId, newer.attemptId);
+
+    // A stale screen must never adopt B's token and clear it on a second tap.
+    expect(await service.acknowledgeOutcome(), isFalse);
     expect((await journal.read())!.attemptId, newer.attemptId);
   });
 }

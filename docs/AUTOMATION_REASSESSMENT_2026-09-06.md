@@ -2,8 +2,8 @@
 
 Date: 2026-09-06 (Asia/Taipei)
 
-Status: hardened after first Astra review; offline-tested, awaiting second Astra
-review; not live-booking verified
+Status: hardened after two Astra review rounds; all five second-review findings
+addressed and offline-tested; not live-booking verified
 
 ## Primary Astra review objective
 
@@ -279,10 +279,10 @@ Successful checks:
   known-safe no-ticket retry, and stale acknowledgement refusal.
 - Retry-policy tests: base interval, exponential delay, maximum cap,
   non-positive input, and configuration copying.
-- The broader tracked offline suite passed 72/72 tests. Live integration and the
+- The broader tracked offline suite passed 80/80 tests. Live integration and the
   user's uncommitted TLS experiment were intentionally excluded.
 - Model and widget tests were also run successfully.
-- The focused unattended suite passed 40/40 tests.
+- The focused unattended suite passed 48/48 tests.
 
 The browser service still reports pre-existing lints for production `print`
 calls and unnecessary null checks. There were no new compiler errors from the
@@ -412,22 +412,55 @@ strings, and `FileLock.exclusive` is non-blocking on Windows. Fingerprints now
 use explicit unsigned `BigInt` arithmetic, and the transaction lease uses
 `FileLock.blockingExclusive` with handle-close release.
 
-## 12. Second Astra review focus
+## 12. Second Astra review findings and disposition
 
-The second review should inspect the complete uncommitted hardening diff on top
-of `ab23eaf`, not just the first commit. In addition to rerunning the original
-checklist, prioritize:
+The same Astra task reviewed commit `789b040` with reasoning effort reduced to
+`medium`. It ran offline against an isolated snapshot, including the existing
+40 focused tests, synthetic DOM probes, and a separate two-process Windows lock
+probe. It confirmed that the exclusive lease spans recovery, claim, final
+submission, parsing, and persistence without a release/re-entry gap, and that a
+forced lease-owner termination leaves a recoverable pending claim. It nevertheless
+returned a **not ready for unattended production** verdict with five remaining
+findings.
 
-1. Whether `runExclusive` covers recovery read, claim, click, response parsing,
-   and persistence without a release/re-entry gap.
-2. Whether stop/dispose can occur between the last cancellation check and the
-   actual browser click, or cause a journalled attempt to be silently cleared.
-3. Whether any completed, corrupt, unsupported, or temporary record can still be
-   bypassed through an itinerary change, a second service, or a stale UI.
-4. Whether close-only Windows lock release and the named mutex have lifecycle or
-   error paths that could fail open.
-5. Whether the stricter selector or PNR parser still has a false-positive route;
-   false negatives are acceptable because they fail to manual review.
-6. Whether any non-`safeToRetry` result can still return to monitoring.
-7. Whether the new tests themselves miss a realistic race or assert behavior
-   that differs from the packaged Windows application.
+| Second-review finding | Final disposition |
+|---|---|
+| P1: `input[name="agree"]` could be a submit control clicked before the durable claim | Passenger-page recognition and the live helper now require exactly one enabled checkbox inside the single verified `BookingS3` form. The helper assigns its checked property and never invokes `click()` before journaling. Passenger text fields are also scoped to that form and restricted to non-submit input types. |
+| P1: a rejected stale acknowledgement adopted the newer attempt ID, allowing a second tap to clear it | A compare failure now invalidates the UI acknowledgement token. It does not adopt the newer record. A repeated acknowledgement remains false and the newer journal is preserved. |
+| P2: scripts, hidden descendants, split malformed fields, examples, or negative prose could yield a false PNR | PNR extraction is now limited to structural confirmation containers. It validates the complete visible authoritative field, skips hidden and non-rendered descendants, removes document-wide confirmation/PNR text fallbacks, and still rejects conflicting values. |
+| P2: Stop could occur while Puppeteer prepared an element click after the last cancellation check | Element lookup, scrolling, and pointer positioning now finish first. Hermes performs one last cancellation check, then synchronously marks an explicit irreversible dispatch boundary and sends only mouse down/up. The UI states that Stop after this boundary cannot retract the attempt; the durable journal remains locked for reconciliation. |
+| P2: raw sold-out words in scripts or hidden templates could mark an unexpected page safe to retry | `safeToRetry` is assigned only when a visible result-message element inside a verified `BookingS1`/`BookingS2` result context contains a known no-ticket message. Raw or hidden keywords now fall through to manual review. |
+
+The five reproduced PNR/visibility cases, the repeated stale-acknowledgement
+sequence, unsafe agreement-control markup, and hidden/raw no-ticket cases are
+now permanent regression tests. Recovery also treats simultaneous main and
+temporary journal files as conflicting state and fails closed, rather than
+choosing one as authoritative.
+
+## 13. Current safety claim and remaining work
+
+The implementation now supports a credible **local at-most-once automatic final
+dispatch** claim for cooperating Hermes processes:
+
+- every accepted final control is claimed durably before mouse dispatch;
+- the OS lease serializes recovery, claim, dispatch, response parsing, and
+  persistence across processes;
+- all post-claim errors retain manual-reconciliation state and never return
+  `safeToRetry`;
+- stale screens cannot clear records they did not display; and
+- changed/unknown page markup is biased toward stopping rather than retrying.
+
+This is still not server-side exactly-once. THSR supplies no idempotency key or
+reconciliation API to Hermes, so a lost response after dispatch must remain a
+manual check. Before calling the application fully unattended-production ready,
+the remaining evidence gaps are:
+
+1. fixture tests from current, redacted live `BookingS3` and `BookingS4` pages;
+2. an adapter-level test of preparation, cancellation, and mouse dispatch;
+3. fault injection for journal write/delete/rename failures and abrupt reboot or
+   power-loss durability;
+4. packaged Windows mutex/error-path and forced-termination testing; and
+5. resolution of the unrelated `rhttp_plus`/Rust Windows build blocker.
+
+No live reservation, CAPTCHA bypass validation, key access, HAR inspection, or
+unrelated TLS experiment change was performed while resolving either review.

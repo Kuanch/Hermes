@@ -180,7 +180,7 @@ class BookingService extends ChangeNotifier {
         BookingStatus(
           state: BookingState.needsAttention,
           message:
-              'Monitoring was stopped during booking. Check THSR before starting another attempt.',
+              'Monitoring was stopped during booking. A final submission that reached the dispatch boundary cannot be cancelled; check THSR before starting another attempt.',
           lastCheckTime: DateTime.now(),
           checkCount: _status.checkCount,
         ),
@@ -485,8 +485,7 @@ class BookingService extends ChangeNotifier {
     try {
       final cleared = await _attemptJournal.clearIfAttemptMatches(attemptId);
       if (!cleared) {
-        final latest = await _attemptJournal.read();
-        _outcomeAttemptId = latest?.attemptId;
+        _outcomeAttemptId = null;
         _updateStatus(
           BookingStatus(
             state: BookingState.needsAttention,

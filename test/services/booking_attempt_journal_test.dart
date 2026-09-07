@@ -183,6 +183,28 @@ void main() {
     expect(recovered.attemptId, record.attemptId);
   });
 
+  test('conflicting main and temporary journals fail closed', () async {
+    final original = await journal.markFinalSubmissionStarted(bookingInfo());
+    final temporary = File('${journal.file.path}.tmp');
+    final conflicting = BookingAttemptRecord(
+      attemptId: 'cccccccccccccccccccccccccccccccc',
+      fingerprint: 'dddddddddddddddd',
+      phase: BookingAttemptPhase.needsAttention,
+      updatedAt: DateTime.utc(2026, 9, 7),
+    );
+    await temporary.writeAsString(jsonEncode(conflicting.toJson()));
+
+    final firstRead = await journal.read();
+    final secondRead = await journal.read();
+
+    expect(firstRead, isNotNull);
+    expect(firstRead!.requiresManualReview, isTrue);
+    expect(firstRead.isCompleted, isFalse);
+    expect(firstRead.attemptId, isNot(original.attemptId));
+    expect(firstRead.attemptId, isNot(conflicting.attemptId));
+    expect(secondRead!.attemptId, firstRead.attemptId);
+  });
+
   test('refuses to overwrite an unresolved attempt', () async {
     await journal.markFinalSubmissionStarted(bookingInfo());
 

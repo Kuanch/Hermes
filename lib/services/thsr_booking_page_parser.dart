@@ -8,8 +8,8 @@ import 'package:html/parser.dart' as html_parser;
 /// Unknown or changed markup remains an ambiguous result.
 class ThsrBookingPageParser {
   static final RegExp _exactEightDigitCode = RegExp(r'^\d{8}$');
-  static final RegExp _labelledCode = RegExp(
-    r'(?:訂位代號|訂位編號|PNR|Booking\s*(?:Reference|Code)|Reservation\s*(?:Number|Code))\s*[:：#]?\s*(\d{8})(?![A-Za-z0-9-])',
+  static final RegExp _exactLabelledCode = RegExp(
+    r'^(?:訂位代號|訂位編號|PNR|Booking\s*(?:Reference|Code)|Reservation\s*(?:Number|Code))\s*[:：#]?\s*(\d{8})$',
     caseSensitive: false,
   );
 
@@ -23,12 +23,38 @@ class ThsrBookingPageParser {
     '.reservation-confirmation',
   ];
 
-  static const List<String> _confirmationText = [
-    '訂位完成',
-    '訂位成功',
-    'Booking completed',
-    'Reservation confirmed',
+  static const String _passengerFormSelector =
+      '#BookingS3Form, form[name="BookingS3Form"], form[action*="BookingS3Form"]';
+
+  static const List<String> _availabilityResultSelectors = [
+    '#BookingS1Form',
+    '#BookingS2',
+    '#BookingS2Form',
+    'form[name="BookingS2Form"]',
+    'form[action*="BookingS2Form"]',
+    '[data-page="BookingS2"]',
   ];
+
+  static const String _resultMessageSelector =
+      '.feedbackPanelERROR, .feedbackPanelINFO, .message, .alert, '
+      '[role="alert"], .booking-result, .result-message';
+
+  static const List<String> _noTicketText = [
+    '已額滿',
+    '無票',
+    '查無資料',
+    '無可售座位',
+    '無座位',
+    '已無空位',
+    '車次已客滿',
+  ];
+
+  static const Set<String> _nonRenderedTags = {
+    'script',
+    'style',
+    'template',
+    'noscript',
+  };
 
   static const List<String> _errorSelectors = [
     '.feedbackPanelERROR',
@@ -48,43 +74,41 @@ class ThsrBookingPageParser {
 
   static String? extractBookingCode(String html) {
     final document = html_parser.parse(html);
-    if (!_isConfirmationPage(document)) return null;
+    final roots = _visibleRoots(document, _confirmationSelectors);
+    if (roots.isEmpty) return null;
 
     final codes = <String>{};
-    for (final selector in const [
-      '.pnr-code span',
-      '.pnr-code',
-      '[data-pnr]',
-      '[data-booking-code]',
-    ]) {
-      for (final element in document.querySelectorAll(selector)) {
+    for (final root in roots) {
+      // The complete visible value of a PNR field must be exactly eight
+      // digits. Never select its descendants separately: doing so could turn
+      // A<span>12345678</span>B into a false success.
+      for (final element in root.querySelectorAll('.pnr-code')) {
         if (_isHidden(element)) continue;
-        final candidates = [
-          element.text,
-          element.attributes['data-pnr'],
-          element.attributes['data-booking-code'],
-        ];
-        for (final candidate in candidates) {
-          final code = _extractExactEightDigits(candidate);
+        final code = _extractExactEightDigits(_visibleElementText(element));
+        if (code != null) codes.add(code);
+      }
+
+      for (final element in root.querySelectorAll(
+        '[data-pnr], [data-booking-code]',
+      )) {
+        if (_isHidden(element)) continue;
+        for (final attribute in const ['data-pnr', 'data-booking-code']) {
+          final code = _extractExactEightDigits(element.attributes[attribute]);
           if (code != null) codes.add(code);
         }
       }
-    }
 
-    final bodyText = _visibleBodyText(document.body);
-    for (final match in _labelledCode.allMatches(bodyText)) {
-      final prefix = bodyText.substring(
-        match.start > 32 ? match.start - 32 : 0,
-        match.start,
-      );
-      if (RegExp(
-        r'(?:example|sample|demo|範例|示例)\s*$',
-        caseSensitive: false,
-      ).hasMatch(prefix)) {
-        continue;
+      // Labelled fallback is limited to a complete visible field inside the
+      // verified confirmation container. It is not a document-wide search.
+      for (final element in root.querySelectorAll(
+        'div, p, span, li, dd, dt, td, th',
+      )) {
+        if (_isHidden(element)) continue;
+        final field = _visibleElementText(element);
+        final match = _exactLabelledCode.firstMatch(field);
+        final code = match?.group(1);
+        if (code != null) codes.add(code);
       }
-      final code = match.group(1);
-      if (code != null) codes.add(code);
     }
 
     return codes.length == 1 ? codes.single : null;
@@ -92,20 +116,33 @@ class ThsrBookingPageParser {
 
   static bool isPassengerInfoPage(String html) {
     final document = html_parser.parse(html);
-    final hasPassengerId =
-        document.querySelector('input[name="dummyId"]') != null;
-    final hasBookingForm =
-        document.querySelector(
-              '#BookingS3Form, form[name="BookingS3Form"], form[action*="BookingS3Form"]',
-            ) !=
-            null ||
-        html.contains('BookingS3Form');
-    return hasPassengerId && hasBookingForm;
+    final form = _singleVisiblePassengerForm(document);
+    if (form == null) return false;
+
+    final passengerIds = form.querySelectorAll('input[name="dummyId"]');
+    if (passengerIds.length != 1 || !_isSafeTextInput(passengerIds.single)) {
+      return false;
+    }
+
+    final agreements = form.querySelectorAll('input[name="agree"]');
+    if (agreements.length != 1) return false;
+    final agreement = agreements.single;
+    return !_isHidden(agreement) &&
+        !agreement.attributes.containsKey('disabled') &&
+        (agreement.attributes['type'] ?? '').toLowerCase() == 'checkbox';
   }
 
   static bool indicatesNoTickets(String html) {
-    final text = _normalize(html_parser.parse(html).body?.text ?? '');
-    return const ['已額滿', '無可售座位', '無座位', '已無空位', '車次已客滿'].any(text.contains);
+    final document = html_parser.parse(html);
+    final roots = _visibleRoots(document, _availabilityResultSelectors);
+    for (final root in roots) {
+      for (final message in root.querySelectorAll(_resultMessageSelector)) {
+        if (_isHidden(message)) continue;
+        final text = _visibleElementText(message);
+        if (_noTicketText.any(text.contains)) return true;
+      }
+    }
+    return false;
   }
 
   static List<String> extractValidationErrors(String html) {
@@ -128,13 +165,33 @@ class ThsrBookingPageParser {
     return errors.toList(growable: false);
   }
 
-  static bool _isConfirmationPage(dom.Document document) {
-    for (final selector in _confirmationSelectors) {
-      final element = document.querySelector(selector);
-      if (element != null && !_isHidden(element)) return true;
+  static List<dom.Element> _visibleRoots(
+    dom.Document document,
+    List<String> selectors,
+  ) {
+    final roots = <dom.Element>[];
+    for (final selector in selectors) {
+      for (final element in document.querySelectorAll(selector)) {
+        if (!_isHidden(element) && !roots.contains(element)) roots.add(element);
+      }
     }
-    final bodyText = _visibleBodyText(document.body);
-    return _confirmationText.any(bodyText.contains);
+    return roots;
+  }
+
+  static dom.Element? _singleVisiblePassengerForm(dom.Document document) {
+    final forms = document
+        .querySelectorAll(_passengerFormSelector)
+        .where((element) => !_isHidden(element))
+        .toList(growable: false);
+    return forms.length == 1 ? forms.single : null;
+  }
+
+  static bool _isSafeTextInput(dom.Element element) {
+    if (_isHidden(element) || element.attributes.containsKey('disabled')) {
+      return false;
+    }
+    final type = (element.attributes['type'] ?? 'text').toLowerCase();
+    return const {'text', 'email', 'tel'}.contains(type);
   }
 
   static String? _extractExactEightDigits(String? value) {
@@ -165,20 +222,28 @@ class ThsrBookingPageParser {
     return false;
   }
 
-  static String _visibleBodyText(dom.Element? body) {
-    if (body == null) return '';
+  static String _visibleElementText(dom.Element element) {
     final parts = <String>[];
 
     void visit(dom.Node node) {
-      if (node is dom.Element && _isHidden(node)) return;
+      if (node is dom.Element) {
+        if (_nonRenderedTags.contains(node.localName) || _isHidden(node)) {
+          return;
+        }
+      }
       if (node is dom.Text) parts.add(node.data);
       for (final child in node.nodes) {
         visit(child);
       }
     }
 
-    visit(body);
+    visit(element);
     return _normalize(parts.join(' '));
+  }
+
+  static String _visibleBodyText(dom.Element? body) {
+    if (body == null) return '';
+    return _visibleElementText(body);
   }
 
   static String _normalize(String value) {

@@ -20,6 +20,7 @@ class ThsrBrowserService {
   final String openAiApiKey;
   final BookingAttemptJournal attemptJournal;
   bool _finalBookingSubmissionAttempted = false;
+  bool _finalSubmissionDispatchCommitted = false;
   bool _completionInProgress = false;
 
   // Station code mapping
@@ -202,9 +203,7 @@ class ThsrBrowserService {
       }
 
       // Check for no tickets
-      if (content.contains('已額滿') ||
-          content.contains('無票') ||
-          content.contains('查無資料')) {
+      if (ThsrBookingPageParser.indicatesNoTickets(content)) {
         return BookingResult(
           success: false,
           safeToRetry: true,
@@ -282,9 +281,11 @@ class ThsrBrowserService {
       return BookingResult(
         success: false,
         requiresManualReview: _finalBookingSubmissionAttempted,
-        message: _finalBookingSubmissionAttempted
-            ? 'Final submission may have reached THSR, but completion locking failed: $e. Check THSR before retrying.'
-            : 'Booking was not submitted because the local safety lock failed: $e',
+        message: !_finalBookingSubmissionAttempted
+            ? 'Booking was not submitted because the local safety lock failed: $e'
+            : _finalSubmissionDispatchCommitted
+            ? 'Final submission crossed the irreversible dispatch boundary, but completion failed: $e. Check THSR before retrying.'
+            : 'A durable safety claim exists, but final dispatch was not confirmed: $e. Check THSR before clearing it.',
       );
     } finally {
       _completionInProgress = false;
@@ -398,8 +399,10 @@ class ThsrBrowserService {
       attemptId = attempt.attemptId;
       _finalBookingSubmissionAttempted = true;
 
+      await _prepareFinalDispatch(confirmationSelector);
+
       // Stop/dispose may occur while the durable write is in progress. In that
-      // case keep the conservative lock and do not click.
+      // case keep the conservative lock and do not dispatch mouse input.
       if (isCancelled()) {
         await _markNeedsAttentionBestEffort(info, attemptId);
         return BookingResult(
@@ -411,7 +414,12 @@ class ThsrBrowserService {
         );
       }
 
-      await _clickAndSettle(confirmationSelector);
+      // All element lookup, scrolling, and pointer movement completed above.
+      // There is no await between this final cancellation check and committing
+      // the dispatch boundary. From here on Stop cannot retract mouse input;
+      // the durable journal remains the source of truth for reconciliation.
+      _finalSubmissionDispatchCommitted = true;
+      await _dispatchPreparedClickAndSettle();
       content = await page.content ?? '';
 
       final bookingCode = ThsrBookingPageParser.extractBookingCode(content);
@@ -478,7 +486,7 @@ class ThsrBrowserService {
     );
     await _replaceInputValue('input[name="dummyPhone"]', info.phone ?? '');
     await _replaceInputValue('input[name="email"]', info.email ?? '');
-    await _ensureChecked('input[name="agree"]');
+    await _ensurePassengerAgreementChecked();
   }
 
   Future<void> _replaceInputValue(
@@ -488,13 +496,22 @@ class ThsrBrowserService {
   }) async {
     final found = await _page!.evaluate<bool>(
       '''(selector, value) => {
-        const input = document.querySelector(selector);
-        if (!input) return false;
+        const forms = document.querySelectorAll(
+          '#BookingS3Form, form[name="BookingS3Form"], form[action*="BookingS3Form"]'
+        );
+        if (forms.length !== 1) return false;
+        const matches = forms[0].querySelectorAll(selector);
+        if (matches.length !== 1) return false;
+        const input = matches[0];
+        const type = (input.getAttribute('type') || 'text').toLowerCase();
+        if (input.tagName !== 'INPUT' || input.disabled ||
+            !['text', 'email', 'tel'].includes(type)) return false;
+
         input.focus();
         input.value = value;
         input.dispatchEvent(new Event('input', { bubbles: true }));
         input.dispatchEvent(new Event('change', { bubbles: true }));
-        return true;
+        return input.value === value;
       }''',
       args: [selector, value],
     );
@@ -504,15 +521,28 @@ class ThsrBrowserService {
     }
   }
 
-  Future<void> _ensureChecked(String selector) async {
-    await _page!.evaluate<void>(
-      '''(selector) => {
-        const input = document.querySelector(selector);
-        if (!input || input.checked) return;
-        input.click();
-      }''',
-      args: [selector],
-    );
+  Future<void> _ensurePassengerAgreementChecked() async {
+    final checked = await _page!.evaluate<bool>('''() => {
+        const forms = document.querySelectorAll(
+          '#BookingS3Form, form[name="BookingS3Form"], form[action*="BookingS3Form"]'
+        );
+        if (forms.length !== 1) return false;
+        const matches = forms[0].querySelectorAll('input[name="agree"]');
+        if (matches.length !== 1) return false;
+        const input = matches[0];
+        if (input.tagName !== 'INPUT' || input.disabled ||
+            (input.getAttribute('type') || '').toLowerCase() !== 'checkbox') {
+          return false;
+        }
+
+        // Assigning the checked state has no submit default action. In
+        // particular, never call click() on any control before journaling.
+        if (!input.checked) input.checked = true;
+        return input.checked === true;
+      }''');
+    if (checked != true) {
+      throw StateError('A unique passenger agreement checkbox was not found');
+    }
   }
 
   /// Marks the one live BookingS3 control Hermes may submit. Known back/cancel
@@ -559,16 +589,27 @@ class ThsrBrowserService {
       }''');
   }
 
-  Future<void> _clickAndSettle(String selector) async {
-    final navigation = _page!.waitForNavigation(
-      wait: Until.networkIdle,
-      timeout: const Duration(seconds: 20),
-    );
+  /// Completes element lookup, scrolling, and mouse positioning before the
+  /// caller performs its last cancellation check.
+  Future<void> _prepareFinalDispatch(String selector) async {
+    final target = await _page!.$(selector);
+    await target.hover();
+  }
 
-    await _page!.click(selector);
-    try {
-      await navigation;
-    } catch (_) {
+  /// Sends only the already-prepared mouse down/up sequence. Calling this
+  /// method is the explicit irreversible dispatch boundary.
+  Future<void> _dispatchPreparedClickAndSettle() async {
+    final page = _page!;
+    final Future<bool> navigated = page
+        .waitForNavigation(
+          wait: Until.networkIdle,
+          timeout: const Duration(seconds: 20),
+        )
+        .then<bool>((_) => true, onError: (_, __) => false);
+
+    await page.mouse.down();
+    await page.mouse.up();
+    if (!await navigated) {
       // Wicket may update or validate the page without a full navigation.
       await Future.delayed(const Duration(milliseconds: 800));
     }

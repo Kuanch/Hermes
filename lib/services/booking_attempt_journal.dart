@@ -286,9 +286,17 @@ class BookingAttemptJournal {
   }
 
   Future<File?> _readableJournalFile() async {
-    if (await file.exists()) return file;
     final temporary = _temporaryFile;
-    if (await temporary.exists()) return temporary;
+    final mainExists = await file.exists();
+    final temporaryExists = await temporary.exists();
+    if (mainExists && temporaryExists) {
+      // This should only be a transition snapshot. Treating either copy as
+      // authoritative could conceal a newer attempt after an interrupted or
+      // externally modified write.
+      throw StateError('Conflicting booking journal files');
+    }
+    if (mainExists) return file;
+    if (temporaryExists) return temporary;
     return null;
   }
 
