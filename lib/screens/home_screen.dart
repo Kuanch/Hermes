@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
 import '../models/booking_info.dart';
 import '../models/ticket_quantities.dart';
+import '../services/monitor_retry_policy.dart';
 import 'monitor_screen.dart';
 
 class HomeScreen extends StatefulWidget {
@@ -16,6 +19,9 @@ class _HomeScreenState extends State<HomeScreen> {
   final _idNumberController = TextEditingController();
   final _phoneController = TextEditingController();
   final _emailController = TextEditingController();
+  final _captchaFailureLimitController = TextEditingController(text: '3');
+  final _transientFailureLimitController = TextEditingController(text: '5');
+  final _retryIntervalController = TextEditingController(text: '30');
 
   DateTime _selectedDate = DateTime.now();
   String _fromStation = '台北';
@@ -31,8 +37,18 @@ class _HomeScreenState extends State<HomeScreen> {
   int _teenagerTickets = 0;
 
   final List<String> _stations = [
-    '南港', '台北', '板橋', '桃園', '新竹', '苗栗',
-    '台中', '彰化', '雲林', '嘉義', '台南', '左營'
+    '南港',
+    '台北',
+    '板橋',
+    '桃園',
+    '新竹',
+    '苗栗',
+    '台中',
+    '彰化',
+    '雲林',
+    '嘉義',
+    '台南',
+    '左營',
   ];
 
   int get _totalTickets =>
@@ -76,6 +92,8 @@ class _HomeScreenState extends State<HomeScreen> {
               _buildEmailField(),
               const SizedBox(height: 16),
               _buildApiKeySection(),
+              const SizedBox(height: 16),
+              _buildRetrySettings(),
               const SizedBox(height: 24),
               _buildStartButton(),
             ],
@@ -243,7 +261,11 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _buildTicketCounter(String label, int value, ValueChanged<int> onChanged) {
+  Widget _buildTicketCounter(
+    String label,
+    int value,
+    ValueChanged<int> onChanged,
+  ) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4.0),
       child: Row(
@@ -269,7 +291,9 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
               IconButton(
                 icon: const Icon(Icons.add_circle_outline),
-                onPressed: _totalTickets < 10 ? () => onChanged(value + 1) : null,
+                onPressed: _totalTickets < 10
+                    ? () => onChanged(value + 1)
+                    : null,
                 iconSize: 24,
                 constraints: const BoxConstraints(),
                 padding: const EdgeInsets.all(4),
@@ -378,15 +402,92 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Widget _buildRetrySettings() {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12.0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Retry Settings',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Limits apply to consecutive failures. A valid no-ticket response keeps monitoring without a failure limit.',
+              style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+            ),
+            const SizedBox(height: 12),
+            _buildRetryNumberField(
+              fieldKey: const Key('captchaFailureLimit'),
+              controller: _captchaFailureLimitController,
+              label: 'CAPTCHA consecutive failures',
+              helperText:
+                  'Stop for manual review after this many failures (1–10)',
+              minimum: 1,
+              maximum: 10,
+            ),
+            const SizedBox(height: 12),
+            _buildRetryNumberField(
+              fieldKey: const Key('transientFailureLimit'),
+              controller: _transientFailureLimitController,
+              label: 'Network/browser consecutive failures',
+              helperText: 'Stop after this many temporary failures (1–20)',
+              minimum: 1,
+              maximum: 20,
+            ),
+            const SizedBox(height: 12),
+            _buildRetryNumberField(
+              fieldKey: const Key('retryIntervalSeconds'),
+              controller: _retryIntervalController,
+              label: 'Base retry interval (seconds)',
+              helperText:
+                  'No-ticket interval; failures back off up to 5 minutes (10–300)',
+              minimum: 10,
+              maximum: 300,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildRetryNumberField({
+    required Key fieldKey,
+    required TextEditingController controller,
+    required String label,
+    required String helperText,
+    required int minimum,
+    required int maximum,
+  }) {
+    return TextFormField(
+      key: fieldKey,
+      controller: controller,
+      decoration: InputDecoration(
+        labelText: label,
+        helperText: helperText,
+        border: const OutlineInputBorder(),
+      ),
+      keyboardType: TextInputType.number,
+      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+      validator: (value) {
+        final parsed = int.tryParse(value ?? '');
+        if (parsed == null || parsed < minimum || parsed > maximum) {
+          return 'Enter a number from $minimum to $maximum';
+        }
+        return null;
+      },
+    );
+  }
+
   Widget _buildStartButton() {
     return ElevatedButton(
       onPressed: _startMonitoring,
       style: ElevatedButton.styleFrom(
         backgroundColor: Colors.orange,
         padding: const EdgeInsets.symmetric(vertical: 16),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(8),
-        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
       ),
       child: const Text(
         'Start Monitoring and Auto-Booking',
@@ -420,6 +521,19 @@ class _HomeScreenState extends State<HomeScreen> {
         return;
       }
 
+      final retryPolicy = MonitorRetryPolicy(
+        normalInterval: Duration(
+          seconds: int.parse(_retryIntervalController.text),
+        ),
+        maximumBackoff: const Duration(minutes: 5),
+        maxConsecutiveTransientFailures: int.parse(
+          _transientFailureLimitController.text,
+        ),
+        maxConsecutiveCaptchaFailures: int.parse(
+          _captchaFailureLimitController.text,
+        ),
+      );
+
       final ticketQuantities = TicketQuantities(
         fullFare: _fullFareTickets,
         child: _childTickets,
@@ -444,9 +558,8 @@ class _HomeScreenState extends State<HomeScreen> {
       Navigator.push(
         context,
         MaterialPageRoute(
-          builder: (context) => MonitorScreen(
-            bookingInfo: bookingInfo,
-          ),
+          builder: (context) =>
+              MonitorScreen(bookingInfo: bookingInfo, retryPolicy: retryPolicy),
         ),
       );
     }
@@ -458,6 +571,9 @@ class _HomeScreenState extends State<HomeScreen> {
     _idNumberController.dispose();
     _phoneController.dispose();
     _emailController.dispose();
+    _captchaFailureLimitController.dispose();
+    _transientFailureLimitController.dispose();
+    _retryIntervalController.dispose();
     super.dispose();
   }
 }

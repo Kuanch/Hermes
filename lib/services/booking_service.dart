@@ -226,6 +226,7 @@ class BookingService extends ChangeNotifier {
         );
         stopMonitoring();
       } else if (result.shouldRetry) {
+        _consecutiveTransientFailures = 0;
         _consecutiveCaptchaFailures++;
         if (_consecutiveCaptchaFailures >=
             _retryPolicy.maxConsecutiveCaptchaFailures) {
@@ -252,6 +253,7 @@ class BookingService extends ChangeNotifier {
           );
         }
       } else if (result.transientFailure) {
+        _consecutiveCaptchaFailures = 0;
         _consecutiveTransientFailures++;
         if (_consecutiveTransientFailures >=
             _retryPolicy.maxConsecutiveTransientFailures) {
@@ -326,6 +328,7 @@ class BookingService extends ChangeNotifier {
       }
     } catch (e) {
       if (!_isOperationActive(generation)) return;
+      _consecutiveCaptchaFailures = 0;
       _consecutiveTransientFailures++;
       if (_consecutiveTransientFailures >=
           _retryPolicy.maxConsecutiveTransientFailures) {

@@ -3,13 +3,19 @@ import 'package:provider/provider.dart';
 import '../models/booking_info.dart';
 import '../models/booking_status.dart';
 import '../services/booking_service.dart';
+import '../services/monitor_retry_policy.dart';
 
 /// Monitor screen for tracking booking progress.
 /// Uses browser automation with automatic CAPTCHA recognition.
 class MonitorScreen extends StatefulWidget {
   final BookingInfo bookingInfo;
+  final MonitorRetryPolicy retryPolicy;
 
-  const MonitorScreen({super.key, required this.bookingInfo});
+  const MonitorScreen({
+    super.key,
+    required this.bookingInfo,
+    this.retryPolicy = const MonitorRetryPolicy(),
+  });
 
   @override
   State<MonitorScreen> createState() => _MonitorScreenState();
@@ -23,7 +29,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
     super.initState();
 
     // Create booking service (uses browser automation with OpenAI CAPTCHA)
-    _bookingService = BookingService();
+    _bookingService = BookingService(retryPolicy: widget.retryPolicy);
 
     // Start monitoring
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -92,6 +98,12 @@ class _MonitorScreenState extends State<MonitorScreen> {
               '${widget.bookingInfo.fromStation} → ${widget.bookingInfo.toStation}',
             ),
             _buildInfoRow('Seat', widget.bookingInfo.seatPreference),
+            _buildInfoRow(
+              'Retry',
+              '${widget.retryPolicy.normalInterval.inSeconds}s · '
+                  'CAPTCHA ${widget.retryPolicy.maxConsecutiveCaptchaFailures} · '
+                  'Network ${widget.retryPolicy.maxConsecutiveTransientFailures}',
+            ),
           ],
         ),
       ),
@@ -264,7 +276,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
               ),
             ),
           ),
-          Text(value, style: const TextStyle(fontSize: 16)),
+          Expanded(child: Text(value, style: const TextStyle(fontSize: 16))),
         ],
       ),
     );

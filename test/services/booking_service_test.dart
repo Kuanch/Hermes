@@ -14,11 +14,14 @@ class _FakeBrowserService extends ThsrBrowserService {
     BookingAttemptJournal journal, {
     required this.availabilityResult,
     this.availabilityCompleter,
+    this.availabilityResults,
   }) : super(attemptJournal: journal, openAiApiKey: '');
 
   final BookingResult availabilityResult;
   final Completer<BookingResult>? availabilityCompleter;
+  final List<BookingResult>? availabilityResults;
   final Completer<void> checkStarted = Completer<void>();
+  int checkCalls = 0;
   int completeCalls = 0;
   int disposeCalls = 0;
 
@@ -27,7 +30,15 @@ class _FakeBrowserService extends ThsrBrowserService {
 
   @override
   Future<BookingResult> checkTicketAvailability(BookingInfo info) {
+    checkCalls++;
     if (!checkStarted.isCompleted) checkStarted.complete();
+    final results = availabilityResults;
+    if (results != null && results.isNotEmpty) {
+      final index = checkCalls - 1;
+      return Future.value(
+        results[index < results.length ? index : results.length - 1],
+      );
+    }
     return availabilityCompleter?.future ?? Future.value(availabilityResult);
   }
 
@@ -225,6 +236,174 @@ void main() {
 
     expect(service.status.state, BookingState.monitoring);
     expect(service.status.message, 'No tickets available');
+  });
+
+  test('CAPTCHA stops only at the configured consecutive limit', () async {
+    late _FakeBrowserService browser;
+    final stopped = Completer<void>();
+    final service = BookingService(
+      attemptJournal: journal,
+      retryPolicy: const MonitorRetryPolicy(
+        normalInterval: Duration(milliseconds: 1),
+        maximumBackoff: Duration(milliseconds: 2),
+        maxConsecutiveCaptchaFailures: 3,
+      ),
+      browserServiceFactory: (journal) {
+        browser = _FakeBrowserService(
+          journal,
+          availabilityResult: BookingResult(
+            success: false,
+            shouldRetry: true,
+            message: 'CAPTCHA incorrect',
+          ),
+        );
+        return browser;
+      },
+    );
+    addTearDown(service.dispose);
+    service.addListener(() {
+      if (service.status.state == BookingState.needsAttention &&
+          !stopped.isCompleted) {
+        stopped.complete();
+      }
+    });
+
+    await service.startMonitoring(bookingInfo());
+    await stopped.future.timeout(const Duration(seconds: 1));
+
+    expect(browser.checkCalls, 3);
+    expect(service.status.message, contains('3 times in a row'));
+  });
+
+  test('a network result resets the consecutive CAPTCHA count', () async {
+    late _FakeBrowserService browser;
+    final stopped = Completer<void>();
+    final captchaFailure = BookingResult(
+      success: false,
+      shouldRetry: true,
+      message: 'CAPTCHA incorrect',
+    );
+    final service = BookingService(
+      attemptJournal: journal,
+      retryPolicy: const MonitorRetryPolicy(
+        normalInterval: Duration(milliseconds: 1),
+        maximumBackoff: Duration(milliseconds: 2),
+        maxConsecutiveCaptchaFailures: 3,
+        maxConsecutiveTransientFailures: 5,
+      ),
+      browserServiceFactory: (journal) {
+        browser = _FakeBrowserService(
+          journal,
+          availabilityResult: captchaFailure,
+          availabilityResults: [
+            captchaFailure,
+            BookingResult(success: false, transientFailure: true),
+            captchaFailure,
+            captchaFailure,
+            captchaFailure,
+          ],
+        );
+        return browser;
+      },
+    );
+    addTearDown(service.dispose);
+    service.addListener(() {
+      if (service.status.state == BookingState.needsAttention &&
+          !stopped.isCompleted) {
+        stopped.complete();
+      }
+    });
+
+    await service.startMonitoring(bookingInfo());
+    await stopped.future.timeout(const Duration(seconds: 1));
+
+    expect(browser.checkCalls, 5);
+    expect(service.status.message, contains('3 times in a row'));
+  });
+
+  test(
+    'network failures stop only at the configured consecutive limit',
+    () async {
+      late _FakeBrowserService browser;
+      final stopped = Completer<void>();
+      final service = BookingService(
+        attemptJournal: journal,
+        retryPolicy: const MonitorRetryPolicy(
+          normalInterval: Duration(milliseconds: 1),
+          maximumBackoff: Duration(milliseconds: 2),
+          maxConsecutiveTransientFailures: 3,
+        ),
+        browserServiceFactory: (journal) {
+          browser = _FakeBrowserService(
+            journal,
+            availabilityResult: BookingResult(
+              success: false,
+              transientFailure: true,
+              message: 'Temporary connection failure',
+            ),
+          );
+          return browser;
+        },
+      );
+      addTearDown(service.dispose);
+      service.addListener(() {
+        if (service.status.state == BookingState.failed &&
+            !stopped.isCompleted) {
+          stopped.complete();
+        }
+      });
+
+      await service.startMonitoring(bookingInfo());
+      await stopped.future.timeout(const Duration(seconds: 1));
+
+      expect(browser.checkCalls, 3);
+      expect(service.status.message, contains('3 times in a row'));
+    },
+  );
+
+  test('a CAPTCHA result resets the consecutive network count', () async {
+    late _FakeBrowserService browser;
+    final stopped = Completer<void>();
+    final networkFailure = BookingResult(
+      success: false,
+      transientFailure: true,
+      message: 'Temporary connection failure',
+    );
+    final service = BookingService(
+      attemptJournal: journal,
+      retryPolicy: const MonitorRetryPolicy(
+        normalInterval: Duration(milliseconds: 1),
+        maximumBackoff: Duration(milliseconds: 2),
+        maxConsecutiveCaptchaFailures: 5,
+        maxConsecutiveTransientFailures: 3,
+      ),
+      browserServiceFactory: (journal) {
+        browser = _FakeBrowserService(
+          journal,
+          availabilityResult: networkFailure,
+          availabilityResults: [
+            networkFailure,
+            BookingResult(success: false, shouldRetry: true),
+            networkFailure,
+            networkFailure,
+            networkFailure,
+          ],
+        );
+        return browser;
+      },
+    );
+    addTearDown(service.dispose);
+    service.addListener(() {
+      if (service.status.state == BookingState.failed && !stopped.isCompleted) {
+        stopped.complete();
+      }
+    });
+
+    await service.startMonitoring(bookingInfo());
+    await stopped.future.timeout(const Duration(seconds: 1));
+
+    expect(browser.checkCalls, 5);
+    expect(service.status.message, contains('3 times in a row'));
   });
 
   test('stale acknowledgement refuses to clear a newer record', () async {

@@ -279,10 +279,10 @@ Successful checks:
   known-safe no-ticket retry, and stale acknowledgement refusal.
 - Retry-policy tests: base interval, exponential delay, maximum cap,
   non-positive input, and configuration copying.
-- The broader tracked offline suite passed 82/82 tests. Live integration and the
+- The broader tracked offline suite passed 89/89 tests. Live integration and the
   user's uncommitted TLS experiment were intentionally excluded.
 - Model and widget tests were also run successfully.
-- The focused unattended suite passed 50/50 tests.
+- The focused unattended suite passed 58/58 tests.
 
 The browser service still reports pre-existing lints for production `print`
 calls and unnecessary null checks. There were no new compiler errors from the
@@ -480,3 +480,43 @@ Loose sold-out words in scripts, hidden templates, help text, or pages without a
 verified booking context remain non-retryable. The monitor therefore continues
 at its normal interval for this specific sold-out response without weakening the
 post-submit duplicate-booking lock.
+
+## 15. Configurable retry limits and CAPTCHA integration feedback
+
+A subsequent supervised run showed that one rejected CAPTCHA could still stop
+monitoring. The retry policy already defaulted to three consecutive CAPTCHA
+failures, but the live result page can place its visible feedback beside the
+`BookingS1` form and use text variants other than the two raw strings previously
+checked by the browser service. Those pages therefore fell through to the
+unknown-page/manual-review branch before the retry limit could take effect.
+
+CAPTCHA classification now requires both a visible, verified `BookingS1` or
+`BookingS2` context and a visible result-message element containing a known
+CAPTCHA error variant. Hidden elements, scripts, and pages without booking
+context do not qualify. A recognized CAPTCHA rejection returns `shouldRetry`,
+so the monitor stops only when the configured consecutive limit is reached.
+The default is three: failures one and two retry, while failure three stops for
+manual review.
+
+The home screen now exposes per-run retry settings:
+
+| Setting | Default | Accepted range | Behavior |
+|---|---:|---:|---|
+| CAPTCHA consecutive failures | 3 | 1-10 | Stops for manual review at the limit. |
+| Network/browser consecutive failures | 5 | 1-20 | Stops as failed at the limit. |
+| Base retry interval | 30 seconds | 10-300 seconds | Used directly for no-ticket checks and as the starting delay for failure backoff. |
+
+Repeated CAPTCHA and network/browser failures use exponential backoff capped at
+five minutes. A valid no-ticket response continues indefinitely at the selected
+base interval and does not consume either failure budget. "Consecutive" is
+category-specific: a CAPTCHA failure resets the network/browser counter, a
+network/browser failure resets the CAPTCHA counter, and a valid no-ticket or
+successful availability response resets both. This prevents unrelated errors
+from accumulating into a misleading stop condition.
+
+Regression coverage verifies the exact configured stop thresholds, both
+cross-category resets, visible sibling CAPTCHA feedback, rejection of hidden or
+scripted CAPTCHA text, UI defaults, and all three input ranges. The focused
+unattended suite passes 58/58 tests and the complete tracked offline suite passes
+89/89 tests. No live reservation or final-submit action was performed for this
+change.

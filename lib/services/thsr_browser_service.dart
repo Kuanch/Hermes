@@ -194,7 +194,7 @@ class ThsrBrowserService {
       final url = _page!.url ?? '';
 
       // Check for CAPTCHA error
-      if (content.contains('驗證碼錯誤') || content.contains('驗證碼輸入錯誤')) {
+      if (ThsrBookingPageParser.indicatesCaptchaError(content)) {
         return BookingResult(
           success: false,
           message: 'CAPTCHA incorrect',

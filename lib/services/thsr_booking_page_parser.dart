@@ -54,6 +54,18 @@ class ThsrBookingPageParser {
     caseSensitive: false,
   );
 
+  static const List<String> _captchaErrorText = [
+    '驗證碼錯誤',
+    '驗證碼輸入錯誤',
+    '驗證碼輸入不正確',
+    '驗證碼不正確',
+    '驗證碼不符',
+    '驗證碼驗證失敗',
+    '驗證碼已失效',
+    '驗證碼已過期',
+    '驗證碼逾時',
+  ];
+
   static const Set<String> _nonRenderedTags = {
     'script',
     'style',
@@ -135,6 +147,19 @@ class ThsrBookingPageParser {
     return !_isHidden(agreement) &&
         !agreement.attributes.containsKey('disabled') &&
         (agreement.attributes['type'] ?? '').toLowerCase() == 'checkbox';
+  }
+
+  static bool indicatesCaptchaError(String html) {
+    final document = html_parser.parse(html);
+    final roots = _visibleRoots(document, _availabilityResultSelectors);
+    if (roots.isEmpty) return false;
+
+    for (final message in document.querySelectorAll(_resultMessageSelector)) {
+      if (_isHidden(message)) continue;
+      final text = _visibleElementText(message);
+      if (_captchaErrorText.any(text.contains)) return true;
+    }
+    return false;
   }
 
   static bool indicatesNoTickets(String html) {

@@ -192,6 +192,30 @@ void main() {
       expect(ThsrBookingPageParser.isPassengerInfoPage(html), isFalse);
     });
 
+    test('detects a visible CAPTCHA error beside BookingS1', () {
+      const html = '''
+        <main>
+          <div class="feedbackPanelERROR">
+            驗證碼輸入不正確，請重新輸入。
+          </div>
+          <form id="BookingS1Form"></form>
+        </main>
+      ''';
+
+      expect(ThsrBookingPageParser.indicatesCaptchaError(html), isTrue);
+    });
+
+    test('ignores hidden or scripted CAPTCHA error text', () {
+      const html = '''
+        <form id="BookingS1Form">
+          <script>window.error = '驗證碼錯誤';</script>
+          <div hidden class="feedbackPanelERROR">驗證碼不正確</div>
+        </form>
+      ''';
+
+      expect(ThsrBookingPageParser.indicatesCaptchaError(html), isFalse);
+    });
+
     test('detects sold-out responses', () {
       const html = '''
         <form id="BookingS1Form">
