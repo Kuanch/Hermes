@@ -195,8 +195,8 @@ class _MonitorScreenState extends State<MonitorScreen> {
     if (service.status.state == BookingState.success) {
       return ElevatedButton(
         onPressed: () async {
-          await service.acknowledgeOutcome();
-          if (mounted) Navigator.pop(context);
+          final acknowledged = await service.acknowledgeOutcome();
+          if (acknowledged && mounted) Navigator.pop(context);
         },
         style: ElevatedButton.styleFrom(
           backgroundColor: Colors.green,
@@ -207,6 +207,17 @@ class _MonitorScreenState extends State<MonitorScreen> {
     }
 
     if (service.status.state == BookingState.needsAttention) {
+      if (!service.hasOutcomeToAcknowledge) {
+        return ElevatedButton(
+          onPressed: () => Navigator.pop(context),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: Colors.amber.shade800,
+            padding: const EdgeInsets.symmetric(vertical: 16),
+          ),
+          child: const Text('Back', style: TextStyle(fontSize: 18)),
+        );
+      }
+
       return ElevatedButton(
         onPressed: () => _acknowledgeUncertainOutcome(service),
         style: ElevatedButton.styleFrom(
@@ -403,8 +414,8 @@ class _MonitorScreenState extends State<MonitorScreen> {
     );
 
     if (confirmed == true) {
-      await service.acknowledgeOutcome();
-      if (mounted) Navigator.pop(context);
+      final acknowledged = await service.acknowledgeOutcome();
+      if (acknowledged && mounted) Navigator.pop(context);
     }
   }
 

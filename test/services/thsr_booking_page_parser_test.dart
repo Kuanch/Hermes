@@ -3,31 +3,48 @@ import 'package:thsr_ticket_helper/services/thsr_booking_page_parser.dart';
 
 void main() {
   group('ThsrBookingPageParser.extractBookingCode', () {
-    test('extracts the code from the THSR pnr element', () {
+    test('extracts one exact code from a visible BookingS4 PNR element', () {
       const html = '''
         <html><body>
-          <p class="pnr-code"><span>03542583</span></p>
+          <main id="BookingS4">
+            <p class="pnr-code"><span>03542583</span></p>
+          </main>
         </body></html>
       ''';
 
       expect(ThsrBookingPageParser.extractBookingCode(html), '03542583');
     });
 
-    test('extracts a code next to a booking reference label', () {
+    test('extracts a labelled code on a confirmation page', () {
       const html = '''
         <html><body>
-          <div>訂位代號： 12345678</div>
+          <section class="booking-confirmation">
+            <h1>訂位成功</h1>
+            <div>訂位代號： 12345678</div>
+          </section>
         </body></html>
       ''';
 
       expect(ThsrBookingPageParser.extractBookingCode(html), '12345678');
     });
 
+    test('extracts an exact data attribute value', () {
+      const html = '''
+        <div data-page="BookingS4">
+          <span data-pnr="87654321">Reservation confirmed</span>
+        </div>
+      ''';
+
+      expect(ThsrBookingPageParser.extractBookingCode(html), '87654321');
+    });
+
     test('does not accept an unrelated eight-digit number', () {
       const html = '''
         <html><body>
-          <div>查詢流水號 87654321</div>
-          <div>尚未完成訂位</div>
+          <main id="BookingS4">
+            <div>查詢流水號 87654321</div>
+            <div>尚未完成訂位</div>
+          </main>
         </body></html>
       ''';
 
@@ -35,7 +52,59 @@ void main() {
     });
 
     test('does not accept a malformed booking code', () {
-      const html = '<div>訂位代號：1234567</div>';
+      const html = '''
+        <main id="BookingS4"><div>訂位代號：1234567</div></main>
+      ''';
+
+      expect(ThsrBookingPageParser.extractBookingCode(html), isNull);
+    });
+
+    test('rejects PNR embedded in letters', () {
+      const html = '''
+        <main id="BookingS4">
+          <div class="pnr-code">A12345678B</div>
+          <div>PNR 12345678ABC</div>
+        </main>
+      ''';
+
+      expect(ThsrBookingPageParser.extractBookingCode(html), isNull);
+    });
+
+    test('rejects PNR followed by another numeric segment', () {
+      const html = '''
+        <main id="BookingS4"><div>PNR 12345678-9</div></main>
+      ''';
+
+      expect(ThsrBookingPageParser.extractBookingCode(html), isNull);
+    });
+
+    test('requires confirmation-page context', () {
+      const html = '''
+        <html><body><div class="pnr-code">12345678</div></body></html>
+      ''';
+
+      expect(ThsrBookingPageParser.extractBookingCode(html), isNull);
+    });
+
+    test('rejects hidden or example PNR content', () {
+      const html = '''
+        <main id="BookingS4">
+          <div hidden class="pnr-code">12345678</div>
+          <div style="display: none">PNR 87654321</div>
+          <p>Example PNR 11223344</p>
+        </main>
+      ''';
+
+      expect(ThsrBookingPageParser.extractBookingCode(html), isNull);
+    });
+
+    test('rejects conflicting authoritative PNR values', () {
+      const html = '''
+        <main id="BookingS4">
+          <div class="pnr-code">12345678</div>
+          <div data-pnr="87654321"></div>
+        </main>
+      ''';
 
       expect(ThsrBookingPageParser.extractBookingCode(html), isNull);
     });
@@ -81,6 +150,16 @@ void main() {
       expect(errors, contains('身分證字號格式錯誤'));
       expect(errors, contains('請勾選同意'));
       expect(errors.where((e) => e == '身分證字號格式錯誤'), hasLength(1));
+    });
+
+    test('ignores hidden validation text', () {
+      const html = '''
+        <html><body>
+          <div hidden class="feedbackPanelERROR">資料輸入錯誤</div>
+        </body></html>
+      ''';
+
+      expect(ThsrBookingPageParser.extractValidationErrors(html), isEmpty);
     });
   });
 }

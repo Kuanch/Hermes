@@ -20,6 +20,7 @@ class ThsrBrowserService {
   final String openAiApiKey;
   final BookingAttemptJournal attemptJournal;
   bool _finalBookingSubmissionAttempted = false;
+  bool _completionInProgress = false;
 
   // Station code mapping
   static const Map<String, String> stationCodes = {
@@ -166,6 +167,7 @@ class ThsrBrowserService {
         return BookingResult(
           success: false,
           message: 'CAPTCHA recognition failed',
+          shouldRetry: true,
           captchaImage: captchaBytes,
         );
       }
@@ -203,7 +205,11 @@ class ThsrBrowserService {
       if (content.contains('已額滿') ||
           content.contains('無票') ||
           content.contains('查無資料')) {
-        return BookingResult(success: false, message: 'No tickets available');
+        return BookingResult(
+          success: false,
+          safeToRetry: true,
+          message: 'No tickets available',
+        );
       }
 
       // Check for success
@@ -235,7 +241,12 @@ class ThsrBrowserService {
         );
       }
 
-      return BookingResult(success: false, message: 'Unknown result');
+      return BookingResult(
+        success: false,
+        requiresManualReview: true,
+        message:
+            'THSR returned an unexpected page. Automatic monitoring stopped.',
+      );
     } catch (e) {
       print('[Browser] Error: $e');
       return BookingResult(
@@ -247,30 +258,64 @@ class ThsrBrowserService {
   }
 
   /// Complete the booking with passenger info
-  Future<BookingResult> completeBooking(BookingInfo info) async {
-    final page = _page;
-    if (page == null) {
-      return BookingResult(success: false, message: 'No active session');
+  Future<BookingResult> completeBooking(
+    BookingInfo info, {
+    bool Function()? canContinue,
+  }) async {
+    // This synchronous gate protects against two callers entering before the
+    // first asynchronous recovery read or journal write completes.
+    if (_completionInProgress) {
+      return BookingResult(
+        success: false,
+        requiresManualReview: true,
+        message:
+            'Another booking completion is already in progress. Automatic submission was blocked.',
+      );
     }
+    _completionInProgress = true;
+
+    try {
+      return await attemptJournal.runExclusive(
+        () => _completeBookingExclusive(info, canContinue: canContinue),
+      );
+    } catch (e) {
+      return BookingResult(
+        success: false,
+        requiresManualReview: _finalBookingSubmissionAttempted,
+        message: _finalBookingSubmissionAttempted
+            ? 'Final submission may have reached THSR, but completion locking failed: $e. Check THSR before retrying.'
+            : 'Booking was not submitted because the local safety lock failed: $e',
+      );
+    } finally {
+      _completionInProgress = false;
+    }
+  }
+
+  Future<BookingResult> _completeBookingExclusive(
+    BookingInfo info, {
+    bool Function()? canContinue,
+  }) async {
+    String? attemptId;
+
+    bool isCancelled() => canContinue != null && !canContinue();
 
     final recovery = await attemptJournal.read();
     if (recovery != null) {
-      final fingerprint = attemptJournal.fingerprint(info);
-      if (recovery.isCompleted && recovery.fingerprint == fingerprint) {
+      if (recovery.isCompleted) {
         return BookingResult(
           success: true,
           bookingCode: recovery.bookingCode,
-          message: 'Recovered completed booking',
+          attemptId: recovery.attemptId,
+          message: 'Recovered an unacknowledged completed booking',
         );
       }
-      if (recovery.requiresManualReview) {
-        return BookingResult(
-          success: false,
-          requiresManualReview: true,
-          message:
-              'A previous final submission has an uncertain result. Check THSR before trying again.',
-        );
-      }
+      return BookingResult(
+        success: false,
+        requiresManualReview: true,
+        attemptId: recovery.attemptId,
+        message:
+            'A previous final submission has an uncertain result. Check THSR before trying again.',
+      );
     }
 
     if (_finalBookingSubmissionAttempted) {
@@ -282,13 +327,36 @@ class ThsrBrowserService {
       );
     }
 
+    if (isCancelled()) {
+      return BookingResult(
+        success: false,
+        message: 'Booking was cancelled before final submission.',
+      );
+    }
+
+    final page = _page;
+    if (page == null) {
+      return BookingResult(success: false, message: 'No active session');
+    }
+
     try {
       var content = await page.content ?? '';
       final existingCode = ThsrBookingPageParser.extractBookingCode(content);
       if (existingCode != null) {
+        try {
+          final observed = await attemptJournal.markObservedCompleted(
+            info,
+            existingCode,
+          );
+          attemptId = observed.attemptId;
+        } catch (_) {
+          // The strict PNR is authoritative even if local recovery cannot be
+          // added. The UI will refuse an unsafe stale acknowledgement.
+        }
         return BookingResult(
           success: true,
           bookingCode: existingCode,
+          attemptId: attemptId,
           message: 'Booking completed',
         );
       }
@@ -302,59 +370,16 @@ class ThsrBrowserService {
       }
 
       await _fillPassengerDetails(info);
-
-      // Some THSR sessions expose a separate TGo/member validation submit.
-      // Use the live form controls instead of constructing a Wicket URL.
-      final validationSelector = await _prepareSubmitTarget(validation: true);
-      if (validationSelector != null) {
-        await _clickAndSettle(validationSelector);
-        content = await page.content ?? '';
-
-        final codeAfterValidation = ThsrBookingPageParser.extractBookingCode(
-          content,
+      if (isCancelled()) {
+        return BookingResult(
+          success: false,
+          message: 'Booking was cancelled before final submission.',
         );
-        if (codeAfterValidation != null) {
-          return BookingResult(
-            success: true,
-            bookingCode: codeAfterValidation,
-            message: 'Booking completed',
-          );
-        }
-
-        final validationErrors = ThsrBookingPageParser.extractValidationErrors(
-          content,
-        );
-        if (validationErrors.isNotEmpty) {
-          return BookingResult(
-            success: false,
-            message: validationErrors.join(' '),
-          );
-        }
-
-        if (ThsrBookingPageParser.indicatesNoTickets(content)) {
-          return BookingResult(
-            success: false,
-            safeToRetry: true,
-            message: 'Ticket was no longer available. Monitoring can continue.',
-          );
-        }
-
-        if (!ThsrBookingPageParser.isPassengerInfoPage(content)) {
-          return BookingResult(
-            success: false,
-            requiresManualReview: true,
-            message:
-                'THSR left the passenger page after validation, but no booking code was found. Check THSR before retrying.',
-          );
-        }
-
-        // The validation round-trip can replace every form element.
-        await _fillPassengerDetails(info);
       }
 
-      final confirmationSelector = await _prepareSubmitTarget(
-        validation: false,
-      );
+      // An optional member-validation action is never clicked automatically.
+      // Every selected BookingS3 submit is treated as potentially irreversible.
+      final confirmationSelector = await _prepareFinalSubmitTarget();
       if (confirmationSelector == null) {
         return BookingResult(
           success: false,
@@ -362,53 +387,84 @@ class ThsrBrowserService {
         );
       }
 
-      // From this point onward, an exception or unrecognized response is
-      // ambiguous: the server may have accepted the reservation.
-      await attemptJournal.markFinalSubmissionStarted(info);
+      if (isCancelled()) {
+        return BookingResult(
+          success: false,
+          message: 'Booking was cancelled before final submission.',
+        );
+      }
+
+      final attempt = await attemptJournal.markFinalSubmissionStarted(info);
+      attemptId = attempt.attemptId;
       _finalBookingSubmissionAttempted = true;
+
+      // Stop/dispose may occur while the durable write is in progress. In that
+      // case keep the conservative lock and do not click.
+      if (isCancelled()) {
+        await _markNeedsAttentionBestEffort(info, attemptId);
+        return BookingResult(
+          success: false,
+          requiresManualReview: true,
+          attemptId: attemptId,
+          message:
+              'Monitoring stopped after the safety lock was written. Check THSR before clearing it.',
+        );
+      }
+
       await _clickAndSettle(confirmationSelector);
       content = await page.content ?? '';
 
       final bookingCode = ThsrBookingPageParser.extractBookingCode(content);
       if (bookingCode != null) {
         try {
-          await attemptJournal.markCompleted(info, bookingCode);
+          await attemptJournal.markCompleted(
+            info,
+            bookingCode,
+            attemptId: attemptId,
+          );
         } catch (_) {
           // The PNR is authoritative even if updating local recovery fails.
+          // The older finalSubmissionStarted record still fails closed.
         }
         return BookingResult(
           success: true,
           bookingCode: bookingCode,
+          attemptId: attemptId,
           message: 'Booking completed',
         );
       }
 
       final errors = ThsrBookingPageParser.extractValidationErrors(content);
-      await _markNeedsAttentionBestEffort(info);
+      await _markNeedsAttentionBestEffort(info, attemptId);
       return BookingResult(
         success: false,
         requiresManualReview: true,
+        attemptId: attemptId,
         message: errors.isEmpty
             ? 'Final submission was sent, but no booking code was found. Check THSR before retrying.'
             : 'Final submission returned: ${errors.join(' ')} Check THSR before retrying.',
       );
     } catch (e) {
-      if (_finalBookingSubmissionAttempted) {
-        await _markNeedsAttentionBestEffort(info);
+      if (attemptId != null) {
+        await _markNeedsAttentionBestEffort(info, attemptId);
       }
       return BookingResult(
         success: false,
-        requiresManualReview: _finalBookingSubmissionAttempted,
-        message: _finalBookingSubmissionAttempted
+        requiresManualReview: attemptId != null,
+        attemptId: attemptId,
+        message: attemptId != null
             ? 'Final submission may have reached THSR, but confirmation failed: $e. Check THSR before retrying.'
             : 'Booking was not submitted: $e',
       );
     }
   }
 
-  Future<void> _markNeedsAttentionBestEffort(BookingInfo info) async {
+  Future<void> _markNeedsAttentionBestEffort(
+    BookingInfo info,
+    String attemptId,
+  ) async {
     try {
-      await attemptJournal.markNeedsAttention(info);
+      await attemptJournal.markNeedsAttention(info, attemptId: attemptId);
     } catch (_) {
       // Keep the in-memory lock even when disk persistence is unavailable.
     }
@@ -459,12 +515,11 @@ class ThsrBrowserService {
     );
   }
 
-  /// Marks one live BookingS3 submit control and returns a selector for it.
-  /// The validation control is optional. The confirmation control explicitly
-  /// excludes back/cancel and member-check actions.
-  Future<String?> _prepareSubmitTarget({required bool validation}) async {
-    return _page!.evaluate<String?>(
-      '''(validation) => {
+  /// Marks the one live BookingS3 control Hermes may submit. Known back/cancel
+  /// and member-validation actions are excluded; a generic value such as
+  /// `check` is not trusted as evidence that a submit is reversible.
+  Future<String?> _prepareFinalSubmitTarget() async {
+    return _page!.evaluate<String?>('''() => {
         const form = document.querySelector(
           '#BookingS3Form, form[name="BookingS3Form"], form[action*="BookingS3Form"]'
         );
@@ -481,34 +536,27 @@ class ThsrBrowserService {
         const details = controls.map((element) => {
           const text = `\${element.innerText || ''} \${element.value || ''}`.trim();
           const name = (element.name || '').toLowerCase();
-          const value = (element.value || '').toLowerCase();
           const isBack = /返回|上一步|取消|重新查詢|back|cancel/i.test(text) ||
               /backhome|goback/.test(name);
-          const isValidation = name === 'memberact' || value === 'check' ||
+          const isMemberValidation = name === 'memberact' ||
+              /memberact|tgo/.test(name) ||
               (/(tgo|會員)/i.test(text) && /檢核|驗證|確認|check/i.test(text));
-          return { element, text, isBack, isValidation };
-        }).filter((item) => !item.isBack);
+          return { element, text, isBack, isMemberValidation };
+        }).filter((item) => !item.isBack && !item.isMemberValidation);
 
-        let target;
-        if (validation) {
-          target = details.find((item) => item.isValidation);
-        } else {
-          const candidates = details.filter((item) => !item.isValidation);
-          target = candidates.find((item) =>
+        const candidates = details.filter((item) =>
             /確認訂位|完成訂位|確認送出|送出訂位|立即訂位|confirm|submit/i.test(item.text)
-          ) || candidates[candidates.length - 1];
-        }
+          );
+        if (candidates.length !== 1) return null;
+        const target = candidates[0];
 
         document.querySelectorAll('[data-hermes-submit-target]')
             .forEach((element) => element.removeAttribute('data-hermes-submit-target'));
         if (!target) return null;
 
-        const marker = validation ? 'validation' : 'confirmation';
-        target.element.setAttribute('data-hermes-submit-target', marker);
-        return `[data-hermes-submit-target="\${marker}"]`;
-      }''',
-      args: [validation],
-    );
+        target.element.setAttribute('data-hermes-submit-target', 'confirmation');
+        return '[data-hermes-submit-target="confirmation"]';
+      }''');
   }
 
   Future<void> _clickAndSettle(String selector) async {
@@ -603,6 +651,7 @@ class BookingResult {
   final bool shouldRetry;
   final String? message;
   final String? bookingCode;
+  final String? attemptId;
   final List<int>? captchaImage;
   final Map<String, String?>? trainInfo;
   final bool safeToRetry;
@@ -615,6 +664,7 @@ class BookingResult {
     this.shouldRetry = false,
     this.message,
     this.bookingCode,
+    this.attemptId,
     this.captchaImage,
     this.trainInfo,
     this.safeToRetry = false,

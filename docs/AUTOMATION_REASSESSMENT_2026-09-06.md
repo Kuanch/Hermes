@@ -2,7 +2,8 @@
 
 Date: 2026-09-06 (Asia/Taipei)
 
-Status: implementation checkpoint; offline-tested, not live-booking verified
+Status: hardened after first Astra review; offline-tested, awaiting second Astra
+review; not live-booking verified
 
 ## Primary Astra review objective
 
@@ -167,8 +168,10 @@ timeout, THSR 5xx response, Wicket session expiration, anti-bot challenge page,
 DOM change, and PNR parser mismatch. None of these is assumed to be deliberate
 client crashing by THSR.
 
-The current journal protects sequential restarts in one application workflow.
-It does not yet protect two Hermes processes that start concurrently, nor can it
+The current journal serializes the irreversible completion transaction with an
+OS-level blocking file lock. The Windows runner also rejects a second normal
+Hermes process for the same user, and each browser service rejects re-entrant
+completion calls. These are local at-most-once controls; Hermes still cannot
 reconcile directly with THSR after an ambiguous result.
 
 The durable journal is written before the final click. If a PNR is captured, it
@@ -191,15 +194,18 @@ Changes:
 - Verify that the current page actually contains `BookingS3Form` and
   `dummyId` before entering passenger data.
 - Replace input values and dispatch normal `input` and `change` events.
-- Identify an optional TGo/member validation submit separately from the final
-  booking submit.
+- Never auto-click the optional TGo/member-validation submit because its
+  non-booking semantics have not been proven from a current fixture.
 - Use controls from the live form rather than synthesizing a Wicket URL.
 - Exclude back, cancel, and member-check controls from final-submit selection.
+- Require exactly one explicitly labelled final-booking control; do not fall back
+  to an arbitrary last submit control.
 - Treat the point after final submit as ambiguous unless an authoritative PNR
   is found.
 - Extract a booking code only from `.pnr-code`, explicit PNR data attributes,
-  or text adjacent to a booking-reference label.
-- Reject unrelated eight-digit numbers and malformed PNR values.
+  or visible text adjacent to a booking-reference label on a recognized
+  confirmation page.
+- Reject unrelated, embedded, hidden/example, malformed, or conflicting PNRs.
 
 Known limitation: final-submit selection remains a text/name-based heuristic
 because a current authenticated `BookingS3` DOM snapshot was not captured. It
@@ -218,19 +224,25 @@ Changes:
 
 - Store the journal under Windows Local App Data, with a temporary-file write
   before replacement.
-- Store only a one-way itinerary fingerprint, phase, timestamp, and successful
-  PNR. Passenger identity and credentials are excluded.
-- Treat corrupt or partially written state conservatively as manual review.
-- Recover a completed PNR for the same itinerary after restart.
-- Block any unresolved final submission, including when a different itinerary
-  is selected, until the user checks official THSR records.
-- Require an explicit UI acknowledgement before clearing an uncertain-result
-  safety lock.
+- Store only a versioned schema, random immutable attempt ID, one-way itinerary
+  fingerprint, phase, timestamp, and successful PNR. Passenger identity and
+  credentials are excluded.
+- Validate version, identifier, fingerprint, timestamp, phase, and phase-specific
+  PNR requirements. Malformed, unsupported, inaccessible, or partially written
+  state fails closed as manual review.
+- Block automatic submission while any record exists, including a completed PNR
+  for a different selected itinerary, until that outcome is acknowledged.
+- Hold a blocking OS file lock across recovery inspection, local claim, final
+  click, and response persistence. A second completion waits, then observes the
+  first process's record instead of submitting.
+- Reject a second normal Windows desktop instance with a named mutex.
+- Bind acknowledgement to the exact immutable attempt ID displayed by that UI;
+  a stale screen cannot clear a newer record.
 
-Known limitation: the journal prevents normal sequential duplicates and restart
-duplicates, but it is not yet a cross-process mutex. Two concurrently launched
-Hermes instances could still race. A single-instance application guard or an
-OS-level lock should be considered before unattended deployment.
+Known limitation: independent journal instances were proven to serialize in a
+Windows unit test, but a packaged two-executable crash/restart test has not yet
+been performed. Abrupt power-loss durability of directory metadata after the
+temporary-file replacement also remains unproven.
 
 ### 5.3 Bounded unattended retry
 
@@ -255,19 +267,22 @@ Changes:
 
 Successful checks:
 
-- PNR/parser tests: valid PNR elements, labelled PNR, unrelated eight-digit
-  rejection, malformed-code rejection, passenger-form detection, sold-out
-  detection, and validation-message extraction.
-- Journal tests: pre-submit persistence, completed PNR recovery, identity-free
-  fingerprinting, itinerary differentiation, corrupt-state blocking,
-  interrupted temporary-file recovery, invalid-PNR rejection, and clearing.
+- PNR/parser tests: confirmation context, exact visible PNR fields, labelled PNR,
+  unrelated/embedded/hyphenated/hidden/example/conflicting value rejection,
+  passenger-form detection, sold-out detection, and visible validation errors.
+- Journal tests: versioned schema, immutable attempt IDs, pre-submit persistence,
+  completed PNR recovery, identity-free fingerprinting, itinerary
+  differentiation, malformed/unsupported-state blocking, interrupted temporary
+  recovery, invalid-PNR rejection, stale acknowledgement, and lock serialization.
+- Booking-service tests: completed-record blocking across itinerary changes,
+  stop during recovery and availability awaits, unknown-result stopping,
+  known-safe no-ticket retry, and stale acknowledgement refusal.
 - Retry-policy tests: base interval, exponential delay, maximum cap,
   non-positive input, and configuration copying.
+- The broader tracked offline suite passed 72/72 tests. Live integration and the
+  user's uncommitted TLS experiment were intentionally excluded.
 - Model and widget tests were also run successfully.
-- Latest focused test run: 21/21 passed.
-- Earlier combined model/parser/journal/widget run: 37/37 passed before the
-  additional invalid-PNR test was added.
-- Static analysis of the newly added unattended modules: no issues.
+- The focused unattended suite passed 40/40 tests.
 
 The browser service still reports pre-existing lints for production `print`
 calls and unnecessary null checks. There were no new compiler errors from the
@@ -363,15 +378,56 @@ Review constraints:
 
 ## 10. Recommended next steps
 
-1. Have Astra perform a read-only review of the commit and produce findings by
-   severity with file/line references.
+1. Have the same Astra task perform a second read-only review of the hardened
+   diff and attempt to disprove the local at-most-once guarantee again.
 2. Resolve the Windows build choice: detach `rhttp_plus` from the main browser
    build or install/support Rust for the experiment.
 3. Add a supervised dry-run mode that reaches `BookingS3`, records a redacted DOM
    fixture, verifies selectors, and stops before final submit.
 4. Add fixture tests using that current redacted `BookingS3` and `BookingS4` HTML.
-5. Add a single-instance Windows guard before unattended operation.
+5. Perform a packaged two-process and forced-termination recovery test on Windows.
 6. Replace plaintext API-key storage and remove permissive TLS callbacks from any
    production path.
 7. Only after the above, perform one explicitly confirmed, user-supervised live
    reservation and verify the returned PNR against official THSR records.
+
+## 11. First Astra review findings and disposition
+
+Astra's first review of commit `ab23eaf` returned a **not ready for unattended
+use** verdict. All seven findings were reproduced or confirmed and addressed:
+
+| Finding | Disposition |
+|---|---|
+| P1: concurrent callers/processes could both submit; stale UI could clear another attempt | Added synchronous in-process completion gate, blocking OS file lease, Windows named mutex, immutable attempt IDs, and compare-before-clear acknowledgement. |
+| P1: a control with `value="check"` could be clicked as unjournaled validation | Removed automated validation clicks. Generic `check` is no longer treated as reversible; the only accepted final control is journalled first. |
+| P1: structurally invalid JSON records could fail open | Added journal schema version 2 and strict phase-specific validation. Every invalid/unsupported record becomes manual review. |
+| P1: changing itinerary bypassed an unacknowledged completed PNR | Any existing completed record is displayed and blocks browser startup regardless of the newly selected fingerprint. |
+| P1: stop/dispose could resume after awaited startup or availability work | Startup is claimed synchronously; operation generations and disposed checks invalidate continuations after every relevant await and immediately around the journal/final-click boundary. |
+| P2: PNR parser accepted embedded or non-authoritative values | PNR requires confirmation context, a visible exact eight-digit value, and no conflicts; embedded, hidden, example, and malformed forms are rejected. |
+| P2: unexpected availability results retried indefinitely | Only explicit `safeToRetry` results schedule another check; unknown pages stop for manual inspection. |
+
+The repair tests also found and fixed two Windows/Dart-specific implementation
+issues: the original integer FNV calculation could produce signed hexadecimal
+strings, and `FileLock.exclusive` is non-blocking on Windows. Fingerprints now
+use explicit unsigned `BigInt` arithmetic, and the transaction lease uses
+`FileLock.blockingExclusive` with handle-close release.
+
+## 12. Second Astra review focus
+
+The second review should inspect the complete uncommitted hardening diff on top
+of `ab23eaf`, not just the first commit. In addition to rerunning the original
+checklist, prioritize:
+
+1. Whether `runExclusive` covers recovery read, claim, click, response parsing,
+   and persistence without a release/re-entry gap.
+2. Whether stop/dispose can occur between the last cancellation check and the
+   actual browser click, or cause a journalled attempt to be silently cleared.
+3. Whether any completed, corrupt, unsupported, or temporary record can still be
+   bypassed through an itinerary change, a second service, or a stale UI.
+4. Whether close-only Windows lock release and the named mutex have lifecycle or
+   error paths that could fail open.
+5. Whether the stricter selector or PNR parser still has a false-positive route;
+   false negatives are acceptable because they fail to manual review.
+6. Whether any non-`safeToRetry` result can still return to monitoring.
+7. Whether the new tests themselves miss a realistic race or assert behavior
+   that differs from the packaged Windows application.

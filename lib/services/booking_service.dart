@@ -1,18 +1,24 @@
 import 'dart:async';
+
 import 'package:flutter/foundation.dart';
+
 import '../models/booking_info.dart';
 import '../models/booking_status.dart';
 import 'booking_attempt_journal.dart';
 import 'monitor_retry_policy.dart';
 import 'thsr_browser_service.dart';
 
+typedef ThsrBrowserServiceFactory =
+    ThsrBrowserService Function(BookingAttemptJournal journal);
+
 /// Service for monitoring and booking THSR tickets.
-/// Uses browser automation (Puppeteer) to bypass anti-bot protection.
+/// Uses browser automation for the website flow.
 ///
 /// Note: Only works on desktop platforms (Windows, macOS, Linux).
 class BookingService extends ChangeNotifier {
   ThsrBrowserService? _browserService;
   final BookingAttemptJournal _attemptJournal;
+  final ThsrBrowserServiceFactory _browserServiceFactory;
   MonitorRetryPolicy _retryPolicy;
   BookingStatus _status = BookingStatus(
     state: BookingState.idle,
@@ -21,18 +27,27 @@ class BookingService extends ChangeNotifier {
 
   Timer? _monitorTimer;
   bool _isChecking = false;
+  bool _startInProgress = false;
   bool _stopped = true;
+  bool _disposed = false;
+  int _operationGeneration = 0;
   int _consecutiveTransientFailures = 0;
   int _consecutiveCaptchaFailures = 0;
+  String? _outcomeAttemptId;
 
   BookingService({
     BookingAttemptJournal? attemptJournal,
     MonitorRetryPolicy? retryPolicy,
+    ThsrBrowserServiceFactory? browserServiceFactory,
   }) : _attemptJournal = attemptJournal ?? BookingAttemptJournal.localAppData(),
-       _retryPolicy = retryPolicy ?? const MonitorRetryPolicy();
+       _retryPolicy = retryPolicy ?? const MonitorRetryPolicy(),
+       _browserServiceFactory =
+           browserServiceFactory ??
+           ((journal) => ThsrBrowserService(attemptJournal: journal));
 
   BookingStatus get status => _status;
   bool get isRunning => _status.isRunning;
+  bool get hasOutcomeToAcknowledge => _outcomeAttemptId != null;
 
   /// Set the normal interval. Transient failures still use bounded backoff.
   void setCheckInterval(int seconds) {
@@ -41,91 +56,117 @@ class BookingService extends ChangeNotifier {
     );
   }
 
-  /// Start monitoring and auto-booking
+  /// Start monitoring and auto-booking.
   Future<void> startMonitoring(BookingInfo bookingInfo) async {
-    if (!_stopped ||
+    if (_disposed ||
+        _startInProgress ||
+        !_stopped ||
         _isChecking ||
         (_monitorTimer != null && _monitorTimer!.isActive)) {
-      return; // Already monitoring
-    }
-
-    final recovery = await _attemptJournal.read();
-    if (recovery != null) {
-      final fingerprint = _attemptJournal.fingerprint(bookingInfo);
-      if (recovery.isCompleted && recovery.fingerprint == fingerprint) {
-        _updateStatus(
-          BookingStatus(
-            state: BookingState.success,
-            message: 'Recovered completed booking: ${recovery.bookingCode}',
-            lastCheckTime: recovery.updatedAt,
-            bookingCode: recovery.bookingCode,
-          ),
-        );
-        return;
-      }
-
-      if (recovery.requiresManualReview) {
-        _updateStatus(
-          BookingStatus(
-            state: BookingState.needsAttention,
-            message:
-                'A previous final submission has an uncertain result. Check the official THSR booking records before clearing the safety lock.',
-            lastCheckTime: recovery.updatedAt,
-          ),
-        );
-        return;
-      }
-    }
-
-    _stopped = false;
-    _consecutiveTransientFailures = 0;
-    _consecutiveCaptchaFailures = 0;
-
-    _updateStatus(
-      BookingStatus(
-        state: BookingState.monitoring,
-        message: 'Initializing browser...',
-        lastCheckTime: DateTime.now(),
-      ),
-    );
-
-    // Initialize browser service
-    _browserService = ThsrBrowserService(attemptJournal: _attemptJournal);
-
-    try {
-      await _browserService!.init(
-        headless: false,
-      ); // Show browser for debugging
-    } catch (e) {
-      _updateStatus(
-        BookingStatus(
-          state: BookingState.failed,
-          message: 'Failed to launch browser: $e',
-          lastCheckTime: DateTime.now(),
-        ),
-      );
       return;
     }
 
-    _updateStatus(
-      BookingStatus(
-        state: BookingState.monitoring,
-        message: 'Browser ready. Monitoring for tickets...',
-        lastCheckTime: DateTime.now(),
-      ),
-    );
+    // Claim startup before the first await. A simultaneous start or a stop
+    // during journal recovery cannot revive this operation later.
+    _startInProgress = true;
+    _stopped = false;
+    final generation = ++_operationGeneration;
 
-    // Execute first check immediately
-    await _checkAndBook(bookingInfo);
+    try {
+      final recovery = await _attemptJournal.read();
+      if (!_isOperationActive(generation)) return;
+
+      if (recovery != null) {
+        _outcomeAttemptId = recovery.attemptId;
+        _stopped = true;
+        if (recovery.isCompleted) {
+          _updateStatus(
+            BookingStatus(
+              state: BookingState.success,
+              message:
+                  'Recovered an unacknowledged completed booking: ${recovery.bookingCode}',
+              lastCheckTime: recovery.updatedAt,
+              bookingCode: recovery.bookingCode,
+            ),
+          );
+        } else {
+          _updateStatus(
+            BookingStatus(
+              state: BookingState.needsAttention,
+              message:
+                  'A previous final submission has an uncertain or invalid recovery state. Check the official THSR booking records before clearing the safety lock.',
+              lastCheckTime: recovery.updatedAt,
+            ),
+          );
+        }
+        return;
+      }
+
+      _outcomeAttemptId = null;
+      _consecutiveTransientFailures = 0;
+      _consecutiveCaptchaFailures = 0;
+
+      _updateStatus(
+        BookingStatus(
+          state: BookingState.monitoring,
+          message: 'Initializing browser...',
+          lastCheckTime: DateTime.now(),
+        ),
+      );
+
+      final browser = _browserServiceFactory(_attemptJournal);
+      _browserService = browser;
+
+      try {
+        await browser.init(headless: false);
+      } catch (e) {
+        if (_isOperationActive(generation)) {
+          _stopped = true;
+          _updateStatus(
+            BookingStatus(
+              state: BookingState.failed,
+              message: 'Failed to launch browser: $e',
+              lastCheckTime: DateTime.now(),
+            ),
+          );
+        }
+        if (identical(_browserService, browser)) _browserService = null;
+        await _safeDisposeBrowser(browser);
+        return;
+      }
+
+      if (!_isOperationActive(generation)) {
+        if (identical(_browserService, browser)) _browserService = null;
+        await _safeDisposeBrowser(browser);
+        return;
+      }
+
+      _updateStatus(
+        BookingStatus(
+          state: BookingState.monitoring,
+          message: 'Browser ready. Monitoring for tickets...',
+          lastCheckTime: DateTime.now(),
+        ),
+      );
+
+      if (_isOperationActive(generation)) {
+        await _checkAndBook(bookingInfo, generation, browser);
+      }
+    } finally {
+      _startInProgress = false;
+    }
   }
 
-  /// Stop monitoring
+  /// Stop monitoring and invalidate every continuation already awaiting I/O.
   void stopMonitoring() {
+    if (_disposed) return;
     _stopped = true;
+    _operationGeneration++;
     _monitorTimer?.cancel();
     _monitorTimer = null;
 
-    if (_status.state == BookingState.monitoring) {
+    if (_status.state == BookingState.monitoring ||
+        _status.state == BookingState.ticketFound) {
       _updateStatus(
         BookingStatus(
           state: BookingState.idle,
@@ -134,14 +175,25 @@ class BookingService extends ChangeNotifier {
           checkCount: _status.checkCount,
         ),
       );
+    } else if (_status.state == BookingState.booking) {
+      _updateStatus(
+        BookingStatus(
+          state: BookingState.needsAttention,
+          message:
+              'Monitoring was stopped during booking. Check THSR before starting another attempt.',
+          lastCheckTime: DateTime.now(),
+          checkCount: _status.checkCount,
+        ),
+      );
     }
   }
 
-  /// Check and book
-  Future<void> _checkAndBook(BookingInfo bookingInfo) async {
-    if (_stopped) return;
-    // Prevent concurrent checks
-    if (_isChecking) return;
+  Future<void> _checkAndBook(
+    BookingInfo bookingInfo,
+    int generation,
+    ThsrBrowserService browser,
+  ) async {
+    if (!_isOperationActive(generation) || _isChecking) return;
     _isChecking = true;
     Duration? nextDelay;
 
@@ -157,12 +209,11 @@ class BookingService extends ChangeNotifier {
         ),
       );
 
-      // Query ticket availability using browser
-      final result = await _browserService!.checkTicketAvailability(
-        bookingInfo,
-      );
+      final result = await browser.checkTicketAvailability(bookingInfo);
+      if (!_isOperationActive(generation)) return;
 
       if (result.requiresManualReview) {
+        _outcomeAttemptId = result.attemptId;
         _updateStatus(
           BookingStatus(
             state: BookingState.needsAttention,
@@ -236,12 +287,19 @@ class BookingService extends ChangeNotifier {
           ),
         );
 
-        // Execute booking
-        await _executeBooking(bookingInfo, newCheckCount);
-        if (!_stopped && _status.state == BookingState.monitoring) {
+        if (_isOperationActive(generation)) {
+          await _executeBooking(
+            bookingInfo,
+            newCheckCount,
+            generation,
+            browser,
+          );
+        }
+        if (_isOperationActive(generation) &&
+            _status.state == BookingState.monitoring) {
           nextDelay = _retryPolicy.normalInterval;
         }
-      } else {
+      } else if (result.safeToRetry) {
         _resetFailureCounters();
         nextDelay = _retryPolicy.normalInterval;
         _updateStatus(
@@ -253,8 +311,21 @@ class BookingService extends ChangeNotifier {
             checkCount: newCheckCount,
           ),
         );
+      } else {
+        _updateStatus(
+          BookingStatus(
+            state: BookingState.needsAttention,
+            message:
+                result.message ??
+                'Unclassified THSR response. Automatic monitoring stopped.',
+            lastCheckTime: now,
+            checkCount: newCheckCount,
+          ),
+        );
+        stopMonitoring();
       }
     } catch (e) {
+      if (!_isOperationActive(generation)) return;
       _consecutiveTransientFailures++;
       if (_consecutiveTransientFailures >=
           _retryPolicy.maxConsecutiveTransientFailures) {
@@ -279,19 +350,26 @@ class BookingService extends ChangeNotifier {
       }
     } finally {
       _isChecking = false;
-      if (!_stopped &&
+      if (_isOperationActive(generation) &&
           nextDelay != null &&
           _status.state == BookingState.monitoring) {
-        _scheduleNextCheck(bookingInfo, nextDelay);
+        _scheduleNextCheck(bookingInfo, nextDelay, generation, browser);
       }
     }
   }
 
-  void _scheduleNextCheck(BookingInfo bookingInfo, Duration delay) {
+  void _scheduleNextCheck(
+    BookingInfo bookingInfo,
+    Duration delay,
+    int generation,
+    ThsrBrowserService browser,
+  ) {
     _monitorTimer?.cancel();
     _monitorTimer = Timer(delay, () {
       _monitorTimer = null;
-      unawaited(_checkAndBook(bookingInfo));
+      if (_isOperationActive(generation)) {
+        unawaited(_checkAndBook(bookingInfo, generation, browser));
+      }
     });
   }
 
@@ -300,8 +378,14 @@ class BookingService extends ChangeNotifier {
     _consecutiveCaptchaFailures = 0;
   }
 
-  /// Execute booking process
-  Future<void> _executeBooking(BookingInfo bookingInfo, int checkCount) async {
+  Future<void> _executeBooking(
+    BookingInfo bookingInfo,
+    int checkCount,
+    int generation,
+    ThsrBrowserService browser,
+  ) async {
+    if (!_isOperationActive(generation)) return;
+
     try {
       _updateStatus(
         BookingStatus(
@@ -312,10 +396,15 @@ class BookingService extends ChangeNotifier {
         ),
       );
 
-      final result = await _browserService!.completeBooking(bookingInfo);
+      if (!_isOperationActive(generation)) return;
+      final result = await browser.completeBooking(
+        bookingInfo,
+        canContinue: () => _isOperationActive(generation),
+      );
+      if (!_isOperationActive(generation)) return;
 
       if (result.success && result.bookingCode != null) {
-        // Booking successful
+        _outcomeAttemptId = result.attemptId;
         _updateStatus(
           BookingStatus(
             state: BookingState.success,
@@ -327,8 +416,7 @@ class BookingService extends ChangeNotifier {
         );
         stopMonitoring();
       } else if (result.requiresManualReview) {
-        // A final submit may already have created a reservation. Retrying here
-        // could create a duplicate booking, so require a human to verify THSR.
+        _outcomeAttemptId = result.attemptId;
         _updateStatus(
           BookingStatus(
             state: BookingState.needsAttention,
@@ -363,6 +451,7 @@ class BookingService extends ChangeNotifier {
         stopMonitoring();
       }
     } catch (e) {
+      if (!_isOperationActive(generation)) return;
       _updateStatus(
         BookingStatus(
           state: BookingState.failed,
@@ -375,20 +464,87 @@ class BookingService extends ChangeNotifier {
     }
   }
 
-  /// Clears a completed or manually verified attempt from local recovery state.
-  Future<void> acknowledgeOutcome() async {
-    await _attemptJournal.clear();
+  /// Clears only the exact completed or manually reconciled attempt displayed
+  /// by this service. Returns false if another process changed the journal.
+  Future<bool> acknowledgeOutcome() async {
+    final attemptId = _outcomeAttemptId;
+    if (attemptId == null) {
+      _updateStatus(
+        BookingStatus(
+          state: BookingState.needsAttention,
+          message:
+              'No matching local safety record is available to clear. Close this screen and inspect THSR before another attempt.',
+          lastCheckTime: DateTime.now(),
+          checkCount: _status.checkCount,
+          bookingCode: _status.bookingCode,
+        ),
+      );
+      return false;
+    }
+
+    try {
+      final cleared = await _attemptJournal.clearIfAttemptMatches(attemptId);
+      if (!cleared) {
+        final latest = await _attemptJournal.read();
+        _outcomeAttemptId = latest?.attemptId;
+        _updateStatus(
+          BookingStatus(
+            state: BookingState.needsAttention,
+            message:
+                'The local booking record changed after this result was shown. Nothing was cleared; check THSR and reopen the monitor.',
+            lastCheckTime: DateTime.now(),
+            checkCount: _status.checkCount,
+            bookingCode: _status.bookingCode,
+          ),
+        );
+        return false;
+      }
+      _outcomeAttemptId = null;
+      return true;
+    } catch (e) {
+      _updateStatus(
+        BookingStatus(
+          state: BookingState.needsAttention,
+          message:
+              'The safety record could not be cleared: $e. It remains locked.',
+          lastCheckTime: DateTime.now(),
+          checkCount: _status.checkCount,
+          bookingCode: _status.bookingCode,
+        ),
+      );
+      return false;
+    }
+  }
+
+  bool _isOperationActive(int generation) {
+    return !_disposed && !_stopped && generation == _operationGeneration;
   }
 
   void _updateStatus(BookingStatus newStatus) {
+    if (_disposed) return;
     _status = newStatus;
     notifyListeners();
   }
 
+  Future<void> _safeDisposeBrowser(ThsrBrowserService browser) async {
+    try {
+      await browser.dispose();
+    } catch (_) {
+      // Shutdown is best effort; operation generation still prevents submits.
+    }
+  }
+
   @override
   void dispose() {
-    stopMonitoring();
-    _browserService?.dispose();
+    if (_disposed) return;
+    _disposed = true;
+    _stopped = true;
+    _operationGeneration++;
+    _monitorTimer?.cancel();
+    _monitorTimer = null;
+    final browser = _browserService;
+    _browserService = null;
+    if (browser != null) unawaited(_safeDisposeBrowser(browser));
     super.dispose();
   }
 }
