@@ -279,10 +279,10 @@ Successful checks:
   known-safe no-ticket retry, and stale acknowledgement refusal.
 - Retry-policy tests: base interval, exponential delay, maximum cap,
   non-positive input, and configuration copying.
-- The broader tracked offline suite passed 80/80 tests. Live integration and the
+- The broader tracked offline suite passed 82/82 tests. Live integration and the
   user's uncommitted TLS experiment were intentionally excluded.
 - Model and widget tests were also run successfully.
-- The focused unattended suite passed 48/48 tests.
+- The focused unattended suite passed 50/50 tests.
 
 The browser service still reports pre-existing lints for production `print`
 calls and unnecessary null checks. There were no new compiler errors from the
@@ -464,3 +464,19 @@ the remaining evidence gaps are:
 
 No live reservation, CAPTCHA bypass validation, key access, HAR inspection, or
 unrelated TLS experiment change was performed while resolving either review.
+
+## 14. First user integration feedback
+
+On 2026-09-08, a supervised user run observed this live THSR response:
+
+> 去程查無可售車次或選購的車票已售完，請重新輸入訂票條件。
+
+The page placed the visible feedback outside the result form, so the hardened
+parser conservatively treated it as unknown and stopped. This outcome occurs
+before passenger details and final submission, and is a legitimate monitoring
+condition. The parser now recognizes that exact visible message when a verified
+`BookingS1` or `BookingS2` context is also present, then returns `safeToRetry`.
+Loose sold-out words in scripts, hidden templates, help text, or pages without a
+verified booking context remain non-retryable. The monitor therefore continues
+at its normal interval for this specific sold-out response without weakening the
+post-submit duplicate-booking lock.

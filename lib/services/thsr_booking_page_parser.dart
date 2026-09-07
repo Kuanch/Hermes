@@ -49,6 +49,11 @@ class ThsrBookingPageParser {
     '車次已客滿',
   ];
 
+  static final RegExp _knownExternalNoTicketMessage = RegExp(
+    r'^(?:error\s*)?去程查無可售車次或選購的車票已售完[，,]\s*請重新輸入訂票條件[。.]*$',
+    caseSensitive: false,
+  );
+
   static const Set<String> _nonRenderedTags = {
     'script',
     'style',
@@ -140,6 +145,22 @@ class ThsrBookingPageParser {
         if (_isHidden(message)) continue;
         final text = _visibleElementText(message);
         if (_noTicketText.any(text.contains)) return true;
+      }
+    }
+
+    // The live site may render its feedback panel as a sibling of BookingS1
+    // instead of inside the form. Permit only the exact observed response in
+    // that position; loose keywords outside a verified result container remain
+    // insufficient because scripts, help text, and hidden templates contain
+    // the same words.
+    if (roots.isNotEmpty) {
+      for (final message in document.querySelectorAll(_resultMessageSelector)) {
+        if (_isHidden(message)) continue;
+        if (_knownExternalNoTicketMessage.hasMatch(
+          _visibleElementText(message),
+        )) {
+          return true;
+        }
       }
     }
     return false;

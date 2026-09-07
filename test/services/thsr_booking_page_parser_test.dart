@@ -202,6 +202,19 @@ void main() {
       expect(ThsrBookingPageParser.indicatesNoTickets(html), isTrue);
     });
 
+    test('retries the observed live sold-out message outside BookingS1', () {
+      const html = '''
+        <main>
+          <div class="feedbackPanelERROR">
+            去程查無可售車次或選購的車票已售完，請重新輸入訂票條件。
+          </div>
+          <form id="BookingS1Form"></form>
+        </main>
+      ''';
+
+      expect(ThsrBookingPageParser.indicatesNoTickets(html), isTrue);
+    });
+
     test('raw or hidden sold-out keywords are not retryable evidence', () {
       const html = '''
         <form id="BookingS1Form">
@@ -209,6 +222,17 @@ void main() {
           <div hidden class="message">查無資料</div>
         </form>
         <div class="message">本頁說明「無票」一詞的定義</div>
+      ''';
+
+      expect(ThsrBookingPageParser.indicatesNoTickets(html), isFalse);
+    });
+
+    test('similar external prose is not treated as safe to retry', () {
+      const html = '''
+        <form id="BookingS1Form"></form>
+        <div class="feedbackPanelERROR">
+          本頁說明：去程查無可售車次時，請稍後再試。
+        </div>
       ''';
 
       expect(ThsrBookingPageParser.indicatesNoTickets(html), isFalse);
