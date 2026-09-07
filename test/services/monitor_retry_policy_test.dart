@@ -25,13 +25,44 @@ void main() {
     expect(policy.backoffFor(0), const Duration(seconds: 30));
   });
 
+  test('applies symmetric random variance around the average', () {
+    const randomized = MonitorRetryPolicy(
+      normalInterval: Duration(seconds: 30),
+      retryVariance: Duration(seconds: 10),
+    );
+
+    expect(
+      randomized.withRandomVariance(randomized.normalInterval, 0),
+      const Duration(seconds: 20),
+    );
+    expect(
+      randomized.withRandomVariance(randomized.normalInterval, 0.5),
+      const Duration(seconds: 30),
+    );
+    expect(
+      randomized.withRandomVariance(randomized.normalInterval, 1),
+      const Duration(seconds: 40),
+    );
+  });
+
+  test('never caps backoff below a one-hour base interval', () {
+    const hourly = MonitorRetryPolicy(
+      normalInterval: Duration(hours: 1),
+      maximumBackoff: Duration(minutes: 5),
+    );
+
+    expect(hourly.backoffFor(2), const Duration(hours: 1));
+  });
+
   test('copyWith changes only selected values', () {
     final changed = policy.copyWith(
       normalInterval: const Duration(seconds: 45),
+      retryVariance: const Duration(seconds: 5),
       maxConsecutiveCaptchaFailures: 2,
     );
 
     expect(changed.normalInterval, const Duration(seconds: 45));
+    expect(changed.retryVariance, const Duration(seconds: 5));
     expect(changed.maximumBackoff, policy.maximumBackoff);
     expect(
       changed.maxConsecutiveTransientFailures,

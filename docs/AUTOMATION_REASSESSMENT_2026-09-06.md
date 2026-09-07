@@ -279,10 +279,10 @@ Successful checks:
   known-safe no-ticket retry, and stale acknowledgement refusal.
 - Retry-policy tests: base interval, exponential delay, maximum cap,
   non-positive input, and configuration copying.
-- The broader tracked offline suite passed 89/89 tests. Live integration and the
+- The broader tracked offline suite passed 92/92 tests. Live integration and the
   user's uncommitted TLS experiment were intentionally excluded.
 - Model and widget tests were also run successfully.
-- The focused unattended suite passed 58/58 tests.
+- The focused unattended suite passed 61/61 tests.
 
 The browser service still reports pre-existing lints for production `print`
 calls and unnecessary null checks. There were no new compiler errors from the
@@ -504,19 +504,42 @@ The home screen now exposes per-run retry settings:
 |---|---:|---:|---|
 | CAPTCHA consecutive failures | 3 | 1-10 | Stops for manual review at the limit. |
 | Network/browser consecutive failures | 5 | 1-20 | Stops as failed at the limit. |
-| Base retry interval | 30 seconds | 10-300 seconds | Used directly for no-ticket checks and as the starting delay for failure backoff. |
+| Base retry interval | 30 seconds | 10-3600 seconds | Average no-ticket delay and starting average for failure backoff. |
+| Random retry variance | 10 seconds | 0 to base minus 10 seconds | Uniform random plus/minus offset around each average delay. |
 
-Repeated CAPTCHA and network/browser failures use exponential backoff capped at
-five minutes. A valid no-ticket response continues indefinitely at the selected
-base interval and does not consume either failure budget. "Consecutive" is
-category-specific: a CAPTCHA failure resets the network/browser counter, a
-network/browser failure resets the CAPTCHA counter, and a valid no-ticket or
+Repeated CAPTCHA and network/browser failures use exponential backoff whose
+average is capped at one hour. A valid no-ticket response continues at a
+uniformly randomized delay around the selected base interval and does not
+consume either failure budget. "Consecutive" is category-specific: a CAPTCHA
+failure resets the network/browser counter, a network/browser failure resets
+the CAPTCHA counter, and a valid no-ticket or
 successful availability response resets both. This prevents unrelated errors
 from accumulating into a misleading stop condition.
 
 Regression coverage verifies the exact configured stop thresholds, both
 cross-category resets, visible sibling CAPTCHA feedback, rejection of hidden or
-scripted CAPTCHA text, UI defaults, and all three input ranges. The focused
-unattended suite passes 58/58 tests and the complete tracked offline suite passes
-89/89 tests. No live reservation or final-submit action was performed for this
+scripted CAPTCHA text, UI defaults, and all four input ranges. The focused
+unattended suite passes 61/61 tests and the complete tracked offline suite passes
+92/92 tests. No live reservation or final-submit action was performed for this
 change.
+
+### 15.1 Second CAPTCHA integration correction
+
+The next supervised run was confirmed to use commit `762116f`, but a single
+CAPTCHA rejection still stopped as an unknown page. The live feedback uses the
+term `檢測碼` (for example, `檢測碼輸入錯誤，請確認後重新輸入，謝謝！`), while the
+first correction covered only `驗證碼` variants. The classifier now accepts
+visible `檢測碼` and `檢核碼` error variants in the same verified
+`BookingS1`/`BookingS2` context. The exact observed sentence is a regression
+fixture and reaches the existing consecutive CAPTCHA retry budget.
+
+Retry scheduling now applies a fresh uniform random offset to every scheduled
+check. If the base interval is 300 seconds and variance is 60 seconds, each
+normal no-ticket delay is drawn from 240 through 360 seconds, with an expected
+average of 300 seconds. The UI constrains variance so the shortest normal delay
+cannot fall below ten seconds. Failure backoff retains its exponentially
+increasing average, capped at one hour, and applies the same plus/minus variance.
+The monitor status displays the concrete delay selected for the next no-ticket
+check so randomized behavior can be verified during integration testing.
+This scheduling jitter reduces fixed-cadence polling; it is not evidence or a
+guarantee that THSR's automated-traffic controls will accept the requests.

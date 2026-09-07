@@ -22,10 +22,14 @@ void main() {
     final intervalField = tester.widget<TextFormField>(
       find.byKey(const Key('retryIntervalSeconds')),
     );
+    final varianceField = tester.widget<TextFormField>(
+      find.byKey(const Key('retryVarianceSeconds')),
+    );
 
     expect(captchaField.controller!.text, '3');
     expect(transientField.controller!.text, '5');
     expect(intervalField.controller!.text, '30');
+    expect(varianceField.controller!.text, '10');
 
     expect(captchaField.validator!('0'), isNotNull);
     expect(captchaField.validator!('3'), isNull);
@@ -35,6 +39,11 @@ void main() {
     expect(transientField.validator!('21'), isNotNull);
     expect(intervalField.validator!('9'), isNotNull);
     expect(intervalField.validator!('30'), isNull);
-    expect(intervalField.validator!('301'), isNotNull);
+    expect(intervalField.validator!('3600'), isNull);
+    expect(intervalField.validator!('3601'), isNotNull);
+    expect(varianceField.validator!('0'), isNull);
+    expect(varianceField.validator!('10'), isNull);
+    expect(varianceField.validator!('20'), isNull);
+    expect(varianceField.validator!('21'), isNotNull);
   });
 }

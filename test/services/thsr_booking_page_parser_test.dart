@@ -205,6 +205,19 @@ void main() {
       expect(ThsrBookingPageParser.indicatesCaptchaError(html), isTrue);
     });
 
+    test('detects the live THSR 檢測碼 wording', () {
+      const html = '''
+        <main>
+          <span class="feedbackPanelERROR">
+            檢測碼輸入錯誤，請確認後重新輸入，謝謝！
+          </span>
+          <form id="BookingS1Form"></form>
+        </main>
+      ''';
+
+      expect(ThsrBookingPageParser.indicatesCaptchaError(html), isTrue);
+    });
+
     test('ignores hidden or scripted CAPTCHA error text', () {
       const html = '''
         <form id="BookingS1Form">

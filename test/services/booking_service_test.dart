@@ -235,7 +235,10 @@ void main() {
     await service.startMonitoring(bookingInfo());
 
     expect(service.status.state, BookingState.monitoring);
-    expect(service.status.message, 'No tickets available');
+    expect(
+      service.status.message,
+      'No tickets available. Retrying in 3600 seconds.',
+    );
   });
 
   test('CAPTCHA stops only at the configured consecutive limit', () async {

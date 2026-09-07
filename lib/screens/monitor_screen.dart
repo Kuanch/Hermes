@@ -100,7 +100,8 @@ class _MonitorScreenState extends State<MonitorScreen> {
             _buildInfoRow('Seat', widget.bookingInfo.seatPreference),
             _buildInfoRow(
               'Retry',
-              '${widget.retryPolicy.normalInterval.inSeconds}s · '
+              '${widget.retryPolicy.normalInterval.inSeconds}s '
+                  '±${widget.retryPolicy.retryVariance.inSeconds}s · '
                   'CAPTCHA ${widget.retryPolicy.maxConsecutiveCaptchaFailures} · '
                   'Network ${widget.retryPolicy.maxConsecutiveTransientFailures}',
             ),

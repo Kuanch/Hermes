@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
@@ -20,6 +21,7 @@ class BookingService extends ChangeNotifier {
   final BookingAttemptJournal _attemptJournal;
   final ThsrBrowserServiceFactory _browserServiceFactory;
   MonitorRetryPolicy _retryPolicy;
+  final Random _retryRandom;
   BookingStatus _status = BookingStatus(
     state: BookingState.idle,
     message: '尚未開始',
@@ -39,8 +41,10 @@ class BookingService extends ChangeNotifier {
     BookingAttemptJournal? attemptJournal,
     MonitorRetryPolicy? retryPolicy,
     ThsrBrowserServiceFactory? browserServiceFactory,
+    Random? retryRandom,
   }) : _attemptJournal = attemptJournal ?? BookingAttemptJournal.localAppData(),
        _retryPolicy = retryPolicy ?? const MonitorRetryPolicy(),
+       _retryRandom = retryRandom ?? Random(),
        _browserServiceFactory =
            browserServiceFactory ??
            ((journal) => ThsrBrowserService(attemptJournal: journal));
@@ -241,7 +245,9 @@ class BookingService extends ChangeNotifier {
           );
           stopMonitoring();
         } else {
-          nextDelay = _retryPolicy.backoffFor(_consecutiveCaptchaFailures);
+          nextDelay = _withRetryVariance(
+            _retryPolicy.backoffFor(_consecutiveCaptchaFailures),
+          );
           _updateStatus(
             _status.copyWith(
               message:
@@ -268,7 +274,9 @@ class BookingService extends ChangeNotifier {
           );
           stopMonitoring();
         } else {
-          nextDelay = _retryPolicy.backoffFor(_consecutiveTransientFailures);
+          nextDelay = _withRetryVariance(
+            _retryPolicy.backoffFor(_consecutiveTransientFailures),
+          );
           _updateStatus(
             _status.copyWith(
               message:
@@ -299,16 +307,16 @@ class BookingService extends ChangeNotifier {
         }
         if (_isOperationActive(generation) &&
             _status.state == BookingState.monitoring) {
-          nextDelay = _retryPolicy.normalInterval;
+          nextDelay = _withRetryVariance(_retryPolicy.normalInterval);
         }
       } else if (result.safeToRetry) {
         _resetFailureCounters();
-        nextDelay = _retryPolicy.normalInterval;
+        nextDelay = _withRetryVariance(_retryPolicy.normalInterval);
+        final resultMessage = result.message ?? 'No tickets, continuing';
         _updateStatus(
           _status.copyWith(
             message:
-                result.message ??
-                'No tickets, continuing... (Attempt $newCheckCount)',
+                '$resultMessage. Retrying in ${nextDelay.inSeconds} seconds.',
             lastCheckTime: now,
             checkCount: newCheckCount,
           ),
@@ -342,7 +350,9 @@ class BookingService extends ChangeNotifier {
         );
         stopMonitoring();
       } else {
-        nextDelay = _retryPolicy.backoffFor(_consecutiveTransientFailures);
+        nextDelay = _withRetryVariance(
+          _retryPolicy.backoffFor(_consecutiveTransientFailures),
+        );
         _updateStatus(
           _status.copyWith(
             message:
@@ -359,6 +369,10 @@ class BookingService extends ChangeNotifier {
         _scheduleNextCheck(bookingInfo, nextDelay, generation, browser);
       }
     }
+  }
+
+  Duration _withRetryVariance(Duration average) {
+    return _retryPolicy.withRandomVariance(average, _retryRandom.nextDouble());
   }
 
   void _scheduleNextCheck(

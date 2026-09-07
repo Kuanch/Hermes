@@ -22,6 +22,7 @@ class _HomeScreenState extends State<HomeScreen> {
   final _captchaFailureLimitController = TextEditingController(text: '3');
   final _transientFailureLimitController = TextEditingController(text: '5');
   final _retryIntervalController = TextEditingController(text: '30');
+  final _retryVarianceController = TextEditingController(text: '10');
 
   DateTime _selectedDate = DateTime.now();
   String _fromStation = '台北';
@@ -415,7 +416,8 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             const SizedBox(height: 4),
             Text(
-              'Limits apply to consecutive failures. A valid no-ticket response keeps monitoring without a failure limit.',
+              'Retry delays vary around the selected average. Failure limits '
+              'apply only to consecutive errors.',
               style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
             ),
             const SizedBox(height: 12),
@@ -441,11 +443,20 @@ class _HomeScreenState extends State<HomeScreen> {
             _buildRetryNumberField(
               fieldKey: const Key('retryIntervalSeconds'),
               controller: _retryIntervalController,
-              label: 'Base retry interval (seconds)',
-              helperText:
-                  'No-ticket interval; failures back off up to 5 minutes (10–300)',
+              label: 'Base retry interval / 基礎重試間隔 (seconds)',
+              helperText: 'Average no-ticket and first-error delay (10–3600)',
               minimum: 10,
-              maximum: 300,
+              maximum: 3600,
+            ),
+            const SizedBox(height: 12),
+            _buildRetryNumberField(
+              fieldKey: const Key('retryVarianceSeconds'),
+              controller: _retryVarianceController,
+              label: 'Random retry variance / 隨機重試時間 (± seconds)',
+              helperText: 'Each delay is randomly selected around the average',
+              minimum: 0,
+              maximum: 3590,
+              validator: _validateRetryVariance,
             ),
           ],
         ),
@@ -460,6 +471,7 @@ class _HomeScreenState extends State<HomeScreen> {
     required String helperText,
     required int minimum,
     required int maximum,
+    FormFieldValidator<String>? validator,
   }) {
     return TextFormField(
       key: fieldKey,
@@ -471,14 +483,32 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       keyboardType: TextInputType.number,
       inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-      validator: (value) {
-        final parsed = int.tryParse(value ?? '');
-        if (parsed == null || parsed < minimum || parsed > maximum) {
-          return 'Enter a number from $minimum to $maximum';
-        }
-        return null;
-      },
+      validator:
+          validator ??
+          (value) {
+            final parsed = int.tryParse(value ?? '');
+            if (parsed == null || parsed < minimum || parsed > maximum) {
+              return 'Enter a number from $minimum to $maximum';
+            }
+            return null;
+          },
     );
+  }
+
+  String? _validateRetryVariance(String? value) {
+    final variance = int.tryParse(value ?? '');
+    if (variance == null || variance < 0 || variance > 3590) {
+      return 'Enter a number from 0 to 3590';
+    }
+
+    final average = int.tryParse(_retryIntervalController.text);
+    if (average != null && average >= 10 && average <= 3600) {
+      final maximumForAverage = average - 10;
+      if (variance > maximumForAverage) {
+        return 'Use at most $maximumForAverage seconds for this average';
+      }
+    }
+    return null;
   }
 
   Widget _buildStartButton() {
@@ -525,7 +555,10 @@ class _HomeScreenState extends State<HomeScreen> {
         normalInterval: Duration(
           seconds: int.parse(_retryIntervalController.text),
         ),
-        maximumBackoff: const Duration(minutes: 5),
+        retryVariance: Duration(
+          seconds: int.parse(_retryVarianceController.text),
+        ),
+        maximumBackoff: const Duration(hours: 1),
         maxConsecutiveTransientFailures: int.parse(
           _transientFailureLimitController.text,
         ),
@@ -574,6 +607,7 @@ class _HomeScreenState extends State<HomeScreen> {
     _captchaFailureLimitController.dispose();
     _transientFailureLimitController.dispose();
     _retryIntervalController.dispose();
+    _retryVarianceController.dispose();
     super.dispose();
   }
 }

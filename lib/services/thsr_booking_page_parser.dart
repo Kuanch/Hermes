@@ -64,6 +64,12 @@ class ThsrBookingPageParser {
     '驗證碼已失效',
     '驗證碼已過期',
     '驗證碼逾時',
+    '檢測碼錯誤',
+    '檢測碼輸入錯誤',
+    '檢測碼輸入不正確',
+    '檢核碼錯誤',
+    '檢核碼輸入錯誤',
+    '檢核碼輸入不正確',
   ];
 
   static const Set<String> _nonRenderedTags = {
