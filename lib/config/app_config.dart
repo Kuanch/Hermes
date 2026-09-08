@@ -24,12 +24,15 @@ class AppConfig {
     return '';
   }
 
-  // OpenAI model for CAPTCHA recognition
-  // Using gpt-4o for better accuracy
-  static const String openAiModel = 'gpt-4o';
+  // Cost-optimized OpenAI model for the narrow CAPTCHA transcription task.
+  static const String openAiModel = 'gpt-5.6-luna';
+
+  // CAPTCHA transcription does not benefit from hidden reasoning tokens.
+  static const String openAiReasoningEffort = 'none';
 
   // THSR booking URL
-  static const String thsrBookingUrl = 'https://irs.thsrc.com.tw/IMINT/?locale=tw';
+  static const String thsrBookingUrl =
+      'https://irs.thsrc.com.tw/IMINT/?locale=tw';
 
   // Default settings
   static const int maxCaptchaRetries = 3;

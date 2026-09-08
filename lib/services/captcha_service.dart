@@ -1,5 +1,9 @@
 import 'dart:convert';
-import 'dart:io';
+import 'dart:developer' as developer;
+
+import 'package:http/http.dart' as http;
+
+import '../config/app_config.dart';
 
 /// CAPTCHA service interface
 /// Provides flexibility to switch between different CAPTCHA recognition methods
@@ -23,90 +27,211 @@ class ManualCaptchaService implements CaptchaService {
   }
 }
 
+/// Result used only for the immediate form submission and aggregate metrics.
+/// The metrics store deliberately excludes [text] and the source image.
+class CaptchaRecognitionResult {
+  final String model;
+  final String? text;
+  final bool apiSucceeded;
+  final int promptTokens;
+  final int completionTokens;
+  final int totalTokens;
+  final Duration latency;
+
+  const CaptchaRecognitionResult({
+    required this.model,
+    required this.text,
+    required this.apiSucceeded,
+    required this.latency,
+    this.promptTokens = 0,
+    this.completionTokens = 0,
+    this.totalTokens = 0,
+  });
+
+  bool get hasValidFormat => text != null;
+}
+
 /// GPT/LLM API CAPTCHA recognition service
 /// Uses OpenAI Vision API to recognize CAPTCHA images
 class LLMCaptchaService implements CaptchaService {
   final String apiKey;
   final String model;
   final String apiEndpoint;
+  final http.Client? _client;
 
   LLMCaptchaService({
     required this.apiKey,
-    this.model = 'o3-mini',  // Use o3-mini by default
+    this.model = AppConfig.openAiModel,
     this.apiEndpoint = 'https://api.openai.com/v1/chat/completions',
-  });
+    http.Client? client,
+  }) : _client = client;
 
   @override
   Future<String?> recognizeCaptcha(List<int> imageBytes) async {
+    return (await recognizeDetailed(imageBytes)).text;
+  }
+
+  Future<CaptchaRecognitionResult> recognizeDetailed(
+    List<int> imageBytes,
+  ) async {
+    final stopwatch = Stopwatch()..start();
     if (apiKey.isEmpty) {
-      print('[ERROR] OpenAI API key is empty');
-      return null;
+      developer.log(
+        'OpenAI API key is empty',
+        name: 'LLMCaptchaService',
+        level: 1000,
+      );
+      return CaptchaRecognitionResult(
+        model: model,
+        text: null,
+        apiSucceeded: false,
+        latency: stopwatch.elapsed,
+      );
     }
 
     try {
-      print('[DEBUG] Calling OpenAI Vision API for CAPTCHA recognition...');
+      developer.log(
+        'Calling OpenAI Vision API for CAPTCHA recognition',
+        name: 'LLMCaptchaService',
+      );
 
-      // Convert image to base64
-      final base64Image = base64Encode(imageBytes);
-
-      // Prepare the request body
-      final requestBody = {
-        'model': model,
-        'messages': [
-          {
-            'role': 'user',
-            'content': [
-              {
-                'type': 'text',
-                'text': 'This is a CAPTCHA image from Taiwan High Speed Rail booking website. Please read and return ONLY the characters/numbers shown in the image. Return just the text, nothing else. The CAPTCHA is typically 4-6 alphanumeric characters.',
+      final client = _client ?? http.Client();
+      late http.Response response;
+      try {
+        response = await client
+            .post(
+              Uri.parse(apiEndpoint),
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': 'Bearer $apiKey',
               },
-              {
-                'type': 'image_url',
-                'image_url': {
-                  'url': 'data:image/png;base64,$base64Image',
-                },
-              },
-            ],
-          },
-        ],
-        'max_tokens': 50,
-      };
-
-      // Make the API request
-      final httpClient = HttpClient();
-      httpClient.badCertificateCallback = (cert, host, port) => true;
-
-      final request = await httpClient.postUrl(Uri.parse(apiEndpoint));
-      request.headers.set('Content-Type', 'application/json');
-      request.headers.set('Authorization', 'Bearer $apiKey');
-
-      request.write(jsonEncode(requestBody));
-
-      final response = await request.close();
-      final responseBody = await response.transform(utf8.decoder).join();
-
-      print('[DEBUG] OpenAI API response status: ${response.statusCode}');
-
-      if (response.statusCode == 200) {
-        final jsonResponse = jsonDecode(responseBody);
-        final content = jsonResponse['choices']?[0]?['message']?['content'];
-
-        if (content != null) {
-          // Clean up the response - remove whitespace and get just the CAPTCHA text
-          final captchaText = content.toString().trim().replaceAll(RegExp(r'\s+'), '');
-          print('[DEBUG] Recognized CAPTCHA: $captchaText');
-          return captchaText;
-        }
-      } else {
-        print('[ERROR] OpenAI API error: $responseBody');
+              body: jsonEncode(buildRequestBody(imageBytes)),
+            )
+            .timeout(const Duration(seconds: AppConfig.requestTimeoutSeconds));
+      } finally {
+        if (_client == null) client.close();
       }
 
-      httpClient.close();
-      return null;
+      developer.log(
+        'OpenAI API response status: ${response.statusCode}',
+        name: 'LLMCaptchaService',
+      );
+
+      if (response.statusCode == 200) {
+        final decoded = jsonDecode(response.body);
+        if (decoded is! Map<String, dynamic>) {
+          throw const FormatException('Unexpected OpenAI response');
+        }
+        final content = decoded['choices']?[0]?['message']?['content'];
+        final usage = decoded['usage'];
+        final text = parseCaptchaText(content);
+        developer.log(
+          text == null
+              ? 'OpenAI returned an invalid CAPTCHA format'
+              : 'OpenAI returned a valid 4-character format',
+          name: 'LLMCaptchaService',
+        );
+        return CaptchaRecognitionResult(
+          model: model,
+          text: text,
+          apiSucceeded: true,
+          promptTokens: _usageValue(usage, 'prompt_tokens'),
+          completionTokens: _usageValue(usage, 'completion_tokens'),
+          totalTokens: _usageValue(usage, 'total_tokens'),
+          latency: stopwatch.elapsed,
+        );
+      } else {
+        // Do not log the response body: provider errors can contain request
+        // details and the application does not need them for retry decisions.
+        developer.log(
+          'OpenAI API request failed (${response.statusCode})',
+          name: 'LLMCaptchaService',
+          level: 1000,
+        );
+      }
     } catch (e) {
-      print('[ERROR] OpenAI CAPTCHA recognition failed: $e');
-      return null;
+      developer.log(
+        'OpenAI CAPTCHA recognition failed',
+        name: 'LLMCaptchaService',
+        error: e,
+        level: 1000,
+      );
     }
+
+    return CaptchaRecognitionResult(
+      model: model,
+      text: null,
+      apiSucceeded: false,
+      latency: stopwatch.elapsed,
+    );
+  }
+
+  Map<String, Object?> buildRequestBody(List<int> imageBytes) {
+    final base64Image = base64Encode(imageBytes);
+    return {
+      'model': model,
+      'reasoning_effort': AppConfig.openAiReasoningEffort,
+      'max_completion_tokens': 32,
+      'store': false,
+      'messages': [
+        {
+          'role': 'developer',
+          'content':
+              'Transcribe the four visible alphanumeric characters. Use uppercase A-Z and digits 0-9. Return the best reading even when a character is uncertain.',
+        },
+        {
+          'role': 'user',
+          'content': [
+            {
+              'type': 'image_url',
+              'image_url': {
+                'url': 'data:image/png;base64,$base64Image',
+                'detail': 'original',
+              },
+            },
+          ],
+        },
+      ],
+      'response_format': {
+        'type': 'json_schema',
+        'json_schema': {
+          'name': 'captcha_transcription',
+          'strict': true,
+          'schema': {
+            'type': 'object',
+            'properties': {
+              'text': {'type': 'string'},
+            },
+            'required': ['text'],
+            'additionalProperties': false,
+          },
+        },
+      },
+    };
+  }
+
+  static String? parseCaptchaText(Object? content) {
+    if (content is! String) return null;
+
+    Object? candidate = content.trim();
+    try {
+      final decoded = jsonDecode(candidate as String);
+      if (decoded is Map<String, dynamic>) candidate = decoded['text'];
+    } on FormatException {
+      // A strict four-character plain response remains accepted for backward
+      // compatibility if structured output is unavailable for an account.
+    }
+
+    if (candidate is! String) return null;
+    final normalized = candidate.trim().toUpperCase();
+    return RegExp(r'^[A-Z0-9]{4}$').hasMatch(normalized) ? normalized : null;
+  }
+
+  static int _usageValue(Object? usage, String key) {
+    if (usage is Map<String, dynamic> && usage[key] is num) {
+      return (usage[key] as num).toInt();
+    }
+    return 0;
   }
 }
 

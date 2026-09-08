@@ -301,21 +301,27 @@ Windows build status:
 
 ## 7. CAPTCHA status and boundary
 
-`thsr_browser_service.dart` already contains a legacy call to OpenAI Chat
-Completions with an image. `AppConfig.openAiModel` is currently `gpt-4o`, while
-older notes mention `gpt-4o-mini`. These claims and configurations are
-inconsistent.
+The active browser path now uses `gpt-5.6-luna` exclusively for the narrow
+image-to-text step. The request uses `reasoning_effort: none`,
+`max_completion_tokens`, structured output, `store: false`, and
+`detail: original`. The returned value must match `^[A-Z0-9]{4}$`; malformed,
+verbose, short, or long output is rejected locally and is never submitted to
+THSR. The configured three-consecutive-failure policy remains the operational
+guardrail. A locally malformed response is retried once against the same image
+with Luna; there is no automatic escalation to a more expensive model.
 
-This change set does not claim CAPTCHA accuracy and does not validate automated
-CAPTCHA solving. Even if a vision-capable model can read ordinary images, that
-does not establish reliable CAPTCHA performance or authorization to bypass a
-site control. For production design, CAPTCHA handling should be a replaceable
-provider with bounded failure, explicit user/authorized fallback, and no
-anti-bot evasion escalation.
+The application no longer prints the recognized text. It persists only
+aggregate counters per model: API requests/failures, valid/invalid format,
+site acceptance/rejection, token totals, and total latency. The metrics file is
+`%LOCALAPPDATA%/THSRTicketHelper/captcha_metrics.json`; it contains no CAPTCHA
+images or answers, request IDs, timestamps, passenger data, cookies, or API
+keys. Metrics failure cannot stop or alter booking behavior.
 
-Astra should assess the architecture around the provider boundary, error
-classification, and safe handoff. It should not assume that increasing retry
-frequency or stealth flags is an acceptable solution.
+This work still does not certify accuracy or authorization to bypass a site
+control. CAPTCHA handling remains bounded, and no image-retention or local
+training-data collection was added. Long-term collection or model training
+requires a separate legal/terms review and explicit authorization from the
+site operator before implementation.
 
 ## 8. Security and privacy findings not fixed in this commit
 
@@ -543,3 +549,26 @@ The monitor status displays the concrete delay selected for the next no-ticket
 check so randomized behavior can be verified during integration testing.
 This scheduling jitter reduces fixed-cadence polling; it is not evidence or a
 guarantee that THSR's automated-traffic controls will accept the requests.
+
+### 15.2 Luna cost and output-contract correction
+
+The live implementation previously called `gpt-4o`; UI and older service notes
+named other models. All tracked CAPTCHA recognition paths now default to
+`gpt-5.6-luna`. The intent is to minimize total cost while relying on the
+existing consecutive-failure budget rather than maximizing the probability of
+one successful transcription. Luna is never automatically replaced with
+Terra.
+
+Requests use the current Chat Completions parameter names and disable reasoning
+for this narrow transcription. OCR-sensitive image input explicitly requests
+original detail. A strict local four-character alphanumeric validator protects
+the THSR request boundary even if the API returns an explanation or malformed
+structured value. Such a result consumes the same CAPTCHA retry budget as an
+API error after one same-image Luna retry, but does not create an avoidable THSR
+submission.
+
+Aggregate diagnostics allow later comparison of cost per accepted result and
+the observed consecutive-failure rate without creating a CAPTCHA corpus. Unit
+coverage checks the Luna request contract, strict parsing, counter aggregation,
+and absence of image/text/per-attempt data in persisted metrics. No live OpenAI
+or THSR request is performed by these tests.

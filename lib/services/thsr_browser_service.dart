@@ -1,10 +1,10 @@
 import 'dart:async';
-import 'dart:convert';
 import 'package:puppeteer/puppeteer.dart';
-import 'package:http/http.dart' as http;
 import '../config/app_config.dart';
 import '../models/booking_info.dart';
 import 'booking_attempt_journal.dart';
+import 'captcha_metrics_store.dart';
+import 'captcha_service.dart';
 import 'thsr_booking_page_parser.dart';
 
 /// Browser-based THSR service using Puppeteer.
@@ -19,6 +19,9 @@ class ThsrBrowserService {
   Page? _page;
   final String openAiApiKey;
   final BookingAttemptJournal attemptJournal;
+  final LLMCaptchaService _captchaRecognizer;
+  final CaptchaMetricsStore _captchaMetricsStore;
+  String? _pendingCaptchaModel;
   bool _finalBookingSubmissionAttempted = false;
   bool _finalSubmissionDispatchCommitted = false;
   bool _completionInProgress = false;
@@ -44,8 +47,15 @@ class ThsrBrowserService {
   ThsrBrowserService({
     String? openAiApiKey,
     BookingAttemptJournal? attemptJournal,
+    LLMCaptchaService? captchaRecognizer,
+    CaptchaMetricsStore? captchaMetricsStore,
   }) : openAiApiKey = openAiApiKey ?? AppConfig.openAiApiKey,
-       attemptJournal = attemptJournal ?? BookingAttemptJournal.localAppData();
+       attemptJournal = attemptJournal ?? BookingAttemptJournal.localAppData(),
+       _captchaRecognizer =
+           captchaRecognizer ??
+           LLMCaptchaService(apiKey: openAiApiKey ?? AppConfig.openAiApiKey),
+       _captchaMetricsStore =
+           captchaMetricsStore ?? CaptchaMetricsStore.localAppData();
 
   /// Initialize browser instance
   Future<void> init({bool headless = true}) async {
@@ -160,21 +170,32 @@ class ThsrBrowserService {
       }
 
       final captchaBytes = await captchaImg.screenshot();
-      String? captchaText;
+      var recognition = await _captchaRecognizer.recognizeDetailed(
+        captchaBytes,
+      );
+      await _captchaMetricsStore.recordRecognition(recognition);
 
-      captchaText = await _recognizeCaptchaWithOpenAI(captchaBytes);
+      // A protocol-format failure is local: retry Luna once with the same
+      // image instead of sending malformed text or reloading the THSR page.
+      if (recognition.apiSucceeded && !recognition.hasValidFormat) {
+        recognition = await _captchaRecognizer.recognizeDetailed(captchaBytes);
+        await _captchaMetricsStore.recordRecognition(recognition);
+      }
+      final captchaText = recognition.text;
 
-      if (captchaText == null || captchaText.isEmpty) {
+      if (captchaText == null) {
+        _pendingCaptchaModel = null;
         return BookingResult(
           success: false,
-          message: 'CAPTCHA recognition failed',
+          message: 'CAPTCHA recognition failed or returned an invalid format',
           shouldRetry: true,
           captchaImage: captchaBytes,
         );
       }
 
       // Enter CAPTCHA
-      print('[Browser] Entering CAPTCHA: $captchaText');
+      print('[Browser] Entering a validated 4-character CAPTCHA result');
+      _pendingCaptchaModel = recognition.model;
       final captchaInput = await _page!.$('#securityCode');
       await captchaInput?.click();
       await captchaInput?.type(captchaText, delay: Duration(milliseconds: 50));
@@ -195,6 +216,7 @@ class ThsrBrowserService {
 
       // Check for CAPTCHA error
       if (ThsrBookingPageParser.indicatesCaptchaError(content)) {
+        await _recordCaptchaSiteOutcome(accepted: false);
         return BookingResult(
           success: false,
           message: 'CAPTCHA incorrect',
@@ -204,6 +226,7 @@ class ThsrBrowserService {
 
       // Check for no tickets
       if (ThsrBookingPageParser.indicatesNoTickets(content)) {
+        await _recordCaptchaSiteOutcome(accepted: true);
         return BookingResult(
           success: false,
           safeToRetry: true,
@@ -221,6 +244,7 @@ class ThsrBrowserService {
           url.contains('BookingS2') ||
           url.contains('BookingS3')) {
         print('[Browser] Success! Tickets available');
+        await _recordCaptchaSiteOutcome(accepted: true);
 
         // Extract train info
         final priceMatch = RegExp(r'TWD\s*(\d+)').firstMatch(content);
@@ -615,53 +639,14 @@ class ThsrBrowserService {
     }
   }
 
-  /// Recognize CAPTCHA using OpenAI Vision API
-  Future<String?> _recognizeCaptchaWithOpenAI(List<int> imageBytes) async {
-    if (openAiApiKey.isEmpty) {
-      print('[Browser] No OpenAI API key configured');
-      return null;
-    }
-
-    try {
-      final base64Image = base64Encode(imageBytes);
-
-      final response = await http.post(
-        Uri.parse('https://api.openai.com/v1/chat/completions'),
-        headers: {
-          'Authorization': 'Bearer $openAiApiKey',
-          'Content-Type': 'application/json',
-        },
-        body: jsonEncode({
-          'model': AppConfig.openAiModel,
-          'messages': [
-            {
-              'role': 'user',
-              'content': [
-                {
-                  'type': 'text',
-                  'text':
-                      'This is a CAPTCHA image with 4 alphanumeric characters. Read the characters carefully - they may be distorted or have lines through them. Common confusions: 0/O, 1/I/L, 5/S, 8/B, 2/Z. Return ONLY the 4 characters in UPPERCASE with no spaces or punctuation.',
-                },
-                {
-                  'type': 'image_url',
-                  'image_url': {'url': 'data:image/png;base64,$base64Image'},
-                },
-              ],
-            },
-          ],
-          'max_tokens': 20,
-        }),
-      );
-
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        final text = data['choices'][0]['message']['content'] as String;
-        return text.trim().toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]'), '');
-      }
-    } catch (e) {
-      print('[Browser] OpenAI error: $e');
-    }
-    return null;
+  Future<void> _recordCaptchaSiteOutcome({required bool accepted}) async {
+    final model = _pendingCaptchaModel;
+    _pendingCaptchaModel = null;
+    if (model == null) return;
+    await _captchaMetricsStore.recordSiteOutcome(
+      model: model,
+      accepted: accepted,
+    );
   }
 
   /// Take a screenshot
